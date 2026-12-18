@@ -2,6 +2,9 @@
 name = "brisane"
 version = "0.1.0"
 edition = "2024"
+description = "A lightweight and secure web browser"
+license = "Apache-2.0"
+repository = "https://github.com/Martzcode/Brisane"
 
 [dependencies]
 servo = "0.9"
@@ -9,3 +12,16 @@ url = "2.5"
 dpi = "0.1"
 rustls = "0.23"
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+
+# Packaging metadata (used only by release tooling, adds no dependency).
+[package.metadata.deb]
+name = "brisane"
+section = "web"
+priority = "optional"
+depends = "$auto"
+extended-description = "Brisane is a lightweight and secure web browser."
+
+[package.metadata.generate-rpm]
+assets = [
+  { source = "target/release/brisane", dest = "/usr/bin/brisane", mode = "755" },
+]
