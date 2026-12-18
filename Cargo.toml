@@ -8,3 +8,4 @@ servo = "0.9"
 url = "2.5"
 dpi = "0.1"
 rustls = "0.23"
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
