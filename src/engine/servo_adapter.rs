@@ -1,13 +1,13 @@
 //! Servo implementation of [`WebEngine`]. This is the only place that uses Servo types.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use servo::{
-    LoadStatus, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
-    WebViewBuilder, WebViewDelegate,
+    DeviceIntRect, DeviceIntSize, LoadStatus, RenderingContext, Servo, ServoBuilder,
+    SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate,
 };
 
 use super::{EngineError, Frame, PageState, WebEngine, validate_url};
@@ -31,7 +31,8 @@ pub struct ServoEngine {
     servo: Servo,
     webview: WebView,
     delegate: Rc<Delegate>,
-    frame: Rc<RefCell<Option<Frame>>>,
+    rendering_context: Rc<SoftwareRenderingContext>,
+    frame: Option<Frame>,
 }
 
 impl ServoEngine {
@@ -49,7 +50,7 @@ impl ServoEngine {
 
         let servo = ServoBuilder::default().build();
         let delegate = Rc::new(Delegate::default());
-        let webview = WebViewBuilder::new(&servo, rendering_context)
+        let webview = WebViewBuilder::new(&servo, rendering_context.clone())
             .delegate(delegate.clone())
             .build();
 
@@ -67,7 +68,8 @@ impl ServoEngine {
             servo,
             webview,
             delegate,
-            frame: Rc::default(),
+            rendering_context,
+            frame: None,
         })
     }
 }
@@ -120,19 +122,22 @@ impl WebEngine for ServoEngine {
             return;
         }
         self.webview.paint();
-        let slot = self.frame.clone();
-        self.webview.take_screenshot(None, move |result| {
-            if let Ok(image) = result {
-                *slot.borrow_mut() = Some(Frame {
-                    width: image.width(),
-                    height: image.height(),
-                    rgba: image.into_raw(),
-                });
-            }
-        });
+        // Read the pixels straight from the rendering context. `WebView::take_screenshot`
+        // would wait until the page is fully settled (images, fonts, no pending reflow),
+        // which delays or even prevents display of complex pages.
+        let size = self.rendering_context.size();
+        let rect =
+            DeviceIntRect::from_size(DeviceIntSize::new(size.width as i32, size.height as i32));
+        if let Some(image) = self.rendering_context.read_to_image(rect) {
+            self.frame = Some(Frame {
+                width: image.width(),
+                height: image.height(),
+                rgba: image.into_raw(),
+            });
+        }
     }
 
     fn take_frame(&mut self) -> Option<Frame> {
-        self.frame.borrow_mut().take()
+        self.frame.take()
     }
 }
