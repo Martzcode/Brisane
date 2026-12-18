@@ -159,7 +159,7 @@ jobs:
               Sort-Object FullName | Select-Object -Last 1
             $signArgs = @('sign', '/fd', 'SHA256', '/f', $pfx)
             if ($env:MSIX_PFX_PASSWORD) { $signArgs += @('/p', $env:MSIX_PFX_PASSWORD) }
-            & $signtool.FullName @args $out
+            & $signtool.FullName @signArgs $out
             $code = $LASTEXITCODE
             if ($code -eq 0) {
               # Public certificate, to trust the package when sideloading.
