@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use servo::{
@@ -12,6 +13,7 @@ use servo::{
 use super::{EngineError, Frame, PageState, WebEngine, validate_url};
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct Delegate {
@@ -50,6 +52,16 @@ impl ServoEngine {
         let webview = WebViewBuilder::new(&servo, rendering_context)
             .delegate(delegate.clone())
             .build();
+
+        // A load requested before the initial blank page is ready is lost, so wait for it.
+        let start = Instant::now();
+        while webview.load_status() != LoadStatus::Complete {
+            if start.elapsed() > STARTUP_TIMEOUT {
+                return Err(EngineError::Backend("timed out while starting".into()));
+            }
+            servo.spin_event_loop();
+            std::thread::sleep(Duration::from_millis(1));
+        }
 
         Ok(Self {
             servo,
