@@ -1,0 +1,117 @@
+//! Web engine abstraction.
+//!
+//! The application core only depends on the [`WebEngine`] trait defined here. No type from
+//! a concrete engine (Servo or any other) may appear in this module, so that the engine can
+//! be replaced by writing a new adapter.
+
+mod servo_adapter;
+
+pub use servo_adapter::ServoEngine;
+
+use std::fmt;
+
+/// Navigation state of the current page, as reported by the engine.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageState {
+    pub url: Option<String>,
+    pub title: Option<String>,
+    pub loading: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+}
+
+/// A rendered image of the page, in RGBA8 format (4 bytes per pixel, row-major).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum EngineError {
+    /// The URL is malformed or uses a scheme that is not allowed.
+    InvalidUrl(String),
+    /// The underlying engine failed.
+    Backend(String),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidUrl(reason) => write!(f, "invalid URL: {reason}"),
+            Self::Backend(reason) => write!(f, "engine error: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+/// A web engine able to load pages and render them to images.
+///
+/// All methods must be called from the thread that created the engine.
+pub trait WebEngine {
+    /// Starts loading `url`. Only `http` and `https` URLs are accepted.
+    fn load_url(&mut self, url: &str) -> Result<(), EngineError>;
+    fn reload(&mut self);
+    fn go_back(&mut self);
+    fn go_forward(&mut self);
+    /// Resizes the page viewport, in physical pixels.
+    fn resize(&mut self, width: u32, height: u32);
+    /// Lets the engine process pending events. Must be called regularly.
+    fn poll(&mut self);
+    fn state(&self) -> PageState;
+    /// Asks the engine to render the current page. The result is delivered by a later
+    /// [`WebEngine::poll`] and retrieved with [`WebEngine::take_frame`].
+    fn request_frame(&mut self);
+    /// Returns the most recently rendered frame, if any, and forgets it.
+    fn take_frame(&mut self) -> Option<Frame>;
+}
+
+/// Checks that `url` is an absolute `http` or `https` URL.
+///
+/// Other schemes (`file`, `javascript`, `data`, ...) are rejected: the browser core never
+/// asks an engine to load them.
+pub fn validate_url(url: &str) -> Result<url::Url, EngineError> {
+    let parsed = url::Url::parse(url.trim()).map_err(|e| EngineError::InvalidUrl(e.to_string()))?;
+    match parsed.scheme() {
+        "http" | "https" if parsed.host().is_some() => Ok(parsed),
+        "http" | "https" => Err(EngineError::InvalidUrl("missing host".into())),
+        other => Err(EngineError::InvalidUrl(format!(
+            "scheme `{other}` is not allowed"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_http_and_https() {
+        assert!(validate_url("https://example.com/path?q=1").is_ok());
+        assert!(validate_url("  http://example.com  ").is_ok());
+    }
+
+    #[test]
+    fn rejects_other_schemes() {
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "ftp://example.com",
+        ] {
+            assert!(
+                matches!(validate_url(url), Err(EngineError::InvalidUrl(_))),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_urls() {
+        for url in ["", "example.com", "https://", "http://:80"] {
+            assert!(validate_url(url).is_err(), "{url}");
+        }
+    }
+}
