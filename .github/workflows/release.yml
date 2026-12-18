@@ -90,13 +90,17 @@ jobs:
     runs-on: windows-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      # Secrets required for a signed MSIX (all optional; without them the MSIX is unsigned):
-      #   MSIX_CERT_BASE64    base64 of the .pfx code-signing certificate
-      #   MSIX_CERT_PASSWORD  password of that .pfx
-      #   MSIX_PUBLISHER      certificate subject, e.g. "CN=Brisane"
-      MSIX_CERT_BASE64: ${{ secrets.MSIX_CERT_BASE64 }}
-      MSIX_CERT_PASSWORD: ${{ secrets.MSIX_CERT_PASSWORD }}
-      MSIX_PUBLISHER: ${{ secrets.MSIX_PUBLISHER }}
+      # Same secret names as the other projects (Daycove). All optional:
+      #   MSIX_PFX_BASE64            base64 of the .pfx signing certificate (subject must equal the publisher)
+      #   MSIX_PFX_PASSWORD          password of that .pfx
+      #   MS_STORE_PUBLISHER         manifest Publisher, e.g. "CN=..." (Partner Center product identity)
+      #   MS_STORE_IDENTITY_NAME     manifest Identity Name
+      #   MS_STORE_PUBLISHER_DISPLAY publisher display name
+      MSIX_PFX_BASE64: ${{ secrets.MSIX_PFX_BASE64 }}
+      MSIX_PFX_PASSWORD: ${{ secrets.MSIX_PFX_PASSWORD }}
+      MS_STORE_PUBLISHER: ${{ secrets.MS_STORE_PUBLISHER }}
+      MS_STORE_IDENTITY_NAME: ${{ secrets.MS_STORE_IDENTITY_NAME }}
+      MS_STORE_PUBLISHER_DISPLAY: ${{ secrets.MS_STORE_PUBLISHER_DISPLAY }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -116,7 +120,9 @@ jobs:
       - name: Build MSIX
         shell: pwsh
         run: |
-          $publisher = if ($env:MSIX_PUBLISHER) { $env:MSIX_PUBLISHER } else { 'CN=Brisane' }
+          $publisher = if ($env:MS_STORE_PUBLISHER) { $env:MS_STORE_PUBLISHER } else { 'CN=7D2188A8-E979-4CC7-B4CA-0B3ADA615D01' }
+          $identity = if ($env:MS_STORE_IDENTITY_NAME) { $env:MS_STORE_IDENTITY_NAME } else { 'Martzcode.Brisane' }
+          $publisherDisplay = if ($env:MS_STORE_PUBLISHER_DISPLAY) { $env:MS_STORE_PUBLISHER_DISPLAY } else { 'Martzcode' }
           $msixVersion = "$env:VERSION.0"
           $layout = 'msix-layout'
           New-Item -ItemType Directory -Force "$layout/Assets" | Out-Null
@@ -134,7 +140,8 @@ jobs:
           }
 
           (Get-Content .github/packaging/AppxManifest.xml -Raw) `
-            -replace '@IDENTITY_NAME@', 'Brisane.Browser' `
+            -replace '@IDENTITY_NAME@', $identity `
+            -replace '@PUBLISHER_DISPLAY@', $publisherDisplay `
             -replace '@PUBLISHER@', $publisher `
             -replace '@VERSION@', $msixVersion |
             Set-Content -Encoding utf8 "$layout/AppxManifest.xml"
@@ -145,17 +152,25 @@ jobs:
           & $sdk.FullName pack /d $layout /p $out /nv
           if ($LASTEXITCODE -ne 0) { throw 'makeappx failed' }
 
-          if ($env:MSIX_CERT_BASE64 -and $env:MSIX_CERT_PASSWORD -and $env:MSIX_PUBLISHER) {
-            $pfx = Join-Path $env:RUNNER_TEMP 'cert.pfx'
-            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:MSIX_CERT_BASE64))
+          if ($env:MSIX_PFX_BASE64) {
+            $pfx = Join-Path $env:RUNNER_TEMP 'msix-signing.pfx'
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:MSIX_PFX_BASE64))
             $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' |
               Sort-Object FullName | Select-Object -Last 1
-            & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:MSIX_CERT_PASSWORD $out
+            $signArgs = @('sign', '/fd', 'SHA256', '/f', $pfx)
+            if ($env:MSIX_PFX_PASSWORD) { $signArgs += @('/p', $env:MSIX_PFX_PASSWORD) }
+            & $signtool.FullName @args $out
             $code = $LASTEXITCODE
+            if ($code -eq 0) {
+              # Public certificate, to trust the package when sideloading.
+              $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 `
+                $pfx, $env:MSIX_PFX_PASSWORD
+              [IO.File]::WriteAllBytes("dist/brisane-$env:VERSION.cer", $cert.Export('Cert'))
+            }
             Remove-Item $pfx -Force
             if ($code -ne 0) { throw 'signtool failed' }
           } else {
-            Write-Warning 'MSIX signing secrets not set: the MSIX is unsigned.'
+            Write-Warning 'MSIX_PFX_BASE64 not set: the MSIX is unsigned.'
           }
       - uses: actions/upload-artifact@v4
         with:
