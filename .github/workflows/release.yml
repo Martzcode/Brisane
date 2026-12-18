@@ -1,0 +1,186 @@
+name: Release
+
+# Builds the installers (deb, rpm, exe, msix, dmg) and publishes them as a
+# GitHub release on every push or merge to main.
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version-build.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake clang pkg-config python3 \
+            libssl-dev libfontconfig1-dev libfreetype-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev libgbm-dev \
+            libdbus-1-dev libudev-dev libharfbuzz-dev
+      - name: Install packaging tools
+        run: cargo install --locked cargo-deb cargo-generate-rpm
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package deb
+        run: cargo deb --no-build --output "brisane_${{ needs.version.outputs.version }}_amd64.deb"
+      - name: Package rpm
+        run: cargo generate-rpm --output "brisane-${{ needs.version.outputs.version }}.x86_64.rpm"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            *.deb
+            *.rpm
+          if-no-files-found: error
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      # Secrets required for a signed MSIX (all optional; without them the MSIX is unsigned):
+      #   MSIX_CERT_BASE64    base64 of the .pfx code-signing certificate
+      #   MSIX_CERT_PASSWORD  password of that .pfx
+      #   MSIX_PUBLISHER      certificate subject, e.g. "CN=Brisane"
+      MSIX_CERT_BASE64: ${{ secrets.MSIX_CERT_BASE64 }}
+      MSIX_CERT_PASSWORD: ${{ secrets.MSIX_CERT_PASSWORD }}
+      MSIX_PUBLISHER: ${{ secrets.MSIX_PUBLISHER }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Stage exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/brisane.exe "dist/brisane-$env:VERSION-x64.exe"
+      - name: Build MSIX
+        shell: pwsh
+        run: |
+          $publisher = if ($env:MSIX_PUBLISHER) { $env:MSIX_PUBLISHER } else { 'CN=Brisane' }
+          $msixVersion = "$env:VERSION.0"
+          $layout = 'msix-layout'
+          New-Item -ItemType Directory -Force "$layout/Assets" | Out-Null
+          Copy-Item target/release/brisane.exe $layout/
+
+          # Placeholder logos until the project ships real icons.
+          Add-Type -AssemblyName System.Drawing
+          foreach ($logo in @{ 'StoreLogo' = 50; 'Square44x44Logo' = 44; 'Square150x150Logo' = 150 }.GetEnumerator()) {
+            $bmp = New-Object System.Drawing.Bitmap $logo.Value, $logo.Value
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.Clear([System.Drawing.Color]::FromArgb(255, 30, 90, 160))
+            $g.Dispose()
+            $bmp.Save("$layout/Assets/$($logo.Key).png", [System.Drawing.Imaging.ImageFormat]::Png)
+            $bmp.Dispose()
+          }
+
+          (Get-Content .github/packaging/AppxManifest.xml -Raw) `
+            -replace '@IDENTITY_NAME@', 'Brisane.Browser' `
+            -replace '@PUBLISHER@', $publisher `
+            -replace '@VERSION@', $msixVersion |
+            Set-Content -Encoding utf8 "$layout/AppxManifest.xml"
+
+          $sdk = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe' |
+            Sort-Object FullName | Select-Object -Last 1
+          $out = "dist/brisane-$env:VERSION-x64.msix"
+          & $sdk.FullName pack /d $layout /p $out /nv
+          if ($LASTEXITCODE -ne 0) { throw 'makeappx failed' }
+
+          if ($env:MSIX_CERT_BASE64 -and $env:MSIX_CERT_PASSWORD -and $env:MSIX_PUBLISHER) {
+            $pfx = Join-Path $env:RUNNER_TEMP 'cert.pfx'
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:MSIX_CERT_BASE64))
+            $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' |
+              Sort-Object FullName | Select-Object -Last 1
+            & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:MSIX_CERT_PASSWORD $out
+            $code = $LASTEXITCODE
+            Remove-Item $pfx -Force
+            if ($code -ne 0) { throw 'signtool failed' }
+          } else {
+            Write-Warning 'MSIX signing secrets not set: the MSIX is unsigned.'
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    needs: version
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install build tools
+        run: brew install cmake pkg-config
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package dmg
+        run: |
+          mkdir -p dmg-root/Brisane.app/Contents/MacOS dist
+          cp target/release/brisane dmg-root/Brisane.app/Contents/MacOS/brisane
+          sed "s/@VERSION@/$VERSION/g" .github/packaging/Info.plist > dmg-root/Brisane.app/Contents/Info.plist
+          ln -s /Applications dmg-root/Applications
+          hdiutil create -volname Brisane -srcfolder dmg-root -ov -format UDZO \
+            "dist/brisane-$VERSION-$(uname -m).dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: [version, linux, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          gh release create "$TAG" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Brisane $TAG" \
+            --generate-notes \
+            --prerelease
