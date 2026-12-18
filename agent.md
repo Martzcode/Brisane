@@ -7,6 +7,7 @@
 - À chaque ajout de nouvelle fonctionnalité, créer une branche depuis `main` avant de commencer, nommée `feature/nom-court` (minuscules, mots séparés par des tirets).
 - Les branches doivent exister en ligne (sur `origin`), pas seulement en local : pousser la branche dès sa création (`git push -u origin <branche>`), puis après chaque commit.
 - Attendre la validation des modifications par l'utilisateur avant d'ouvrir une PR et avant tout merge.
+- Une fois les modifications validées par l'utilisateur, enchaîner sans redemander de validation : PR, merge, puis push de `main`.
 
 ## Projet
 
