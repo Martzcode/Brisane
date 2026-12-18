@@ -4,7 +4,7 @@ name: Release
 # GitHub release on every push or merge to main.
 on:
   push:
-    branches: [main]
+    branches: [main, feature/release-workflow] # TEMP: branch trigger for testing
 
 concurrency:
   group: release
@@ -19,22 +19,43 @@ env:
 jobs:
   version:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       version: ${{ steps.v.outputs.version }}
       tag: ${{ steps.v.outputs.tag }}
+      sha: ${{ steps.v.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
       - id: v
         run: |
-          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          version=$(bash .github/scripts/next-version.sh)
+          bash .github/scripts/set-version.sh "$version"
+          sha="$GITHUB_SHA"
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            # Persist the new version in the repository. Pushes made with the
+            # default GITHUB_TOKEN do not trigger new workflow runs (no loop).
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Cargo.toml Cargo.lock
+            git commit -m "chore: release $version [skip ci]"
+            git push origin HEAD:main
+            sha=$(git rev-parse HEAD)
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=v$version-build.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
   linux:
     needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - name: Set version
+        shell: bash
+        run: bash .github/scripts/set-version.sh "${{ needs.version.outputs.version }}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install system dependencies
@@ -77,6 +98,11 @@ jobs:
       MSIX_PUBLISHER: ${{ secrets.MSIX_PUBLISHER }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - name: Set version
+        shell: bash
+        run: bash .github/scripts/set-version.sh "${{ needs.version.outputs.version }}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
@@ -143,6 +169,11 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - name: Set version
+        shell: bash
+        run: bash .github/scripts/set-version.sh "${{ needs.version.outputs.version }}"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install build tools
@@ -165,6 +196,7 @@ jobs:
 
   release:
     needs: [version, linux, windows, macos]
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -180,7 +212,6 @@ jobs:
         run: |
           gh release create "$TAG" artifacts/* \
             --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
+            --target "${{ needs.version.outputs.sha }}" \
             --title "Brisane $TAG" \
-            --generate-notes \
-            --prerelease
+            --generate-notes
