@@ -13,6 +13,10 @@ dpi = "0.1"
 rustls = "0.23"
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
 
+# winit needs a windowing backend on Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["x11", "wayland"] }
+
 # Packaging metadata (used only by release tooling, adds no dependency).
 [package.metadata.deb]
 name = "brisane"
