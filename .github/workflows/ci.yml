@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -48,7 +48,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -62,4 +62,13 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install cmake pkg-config
       - name: Test
+        if: runner.os != 'Windows'
         run: cargo test --locked
+      # Windows runners have no GPU, and Servo cannot start with their basic OpenGL driver:
+      # build everything, but leave out the integration test that needs it.
+      - name: Test (Windows, without Servo)
+        if: runner.os == 'Windows'
+        run: |
+          cargo test --locked --no-run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --lib --bins
