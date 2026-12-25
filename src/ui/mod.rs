@@ -6,6 +6,7 @@
 
 mod egui_adapter;
 mod egui_input;
+mod egui_select;
 
 pub use egui_adapter::EguiUi;
 

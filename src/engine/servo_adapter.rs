@@ -1,20 +1,22 @@
 //! Servo implementation of [`WebEngine`]. This is the only place that uses Servo types.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use servo::{
-    Code, DeviceIntRect, DeviceIntSize, DevicePoint, KeyState, KeyboardEvent, LoadStatus, Location,
-    MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NamedKey,
-    NavigationRequest, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
-    WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
+    Code, DeviceIntRect, DeviceIntSize, DevicePoint, EmbedderControl, EmbedderControlId, KeyState,
+    KeyboardEvent, LoadStatus, Location, MouseButtonAction, MouseButtonEvent,
+    MouseLeftViewportEvent, MouseMoveEvent, NamedKey, NavigationRequest, RenderingContext,
+    SelectElement, SelectElementOption, SelectElementOptionOrOptgroup, Servo, ServoBuilder,
+    SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta,
+    WheelEvent, WheelMode,
 };
 
 use super::{
     Cursor, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, PageState, Point,
-    WebEngine, validate_url,
+    SelectItem, SelectMenu, SelectOption, WebEngine, validate_url,
 };
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
@@ -23,11 +25,28 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Default)]
 struct Delegate {
     new_frame_ready: Cell<bool>,
+    select: RefCell<Option<(SelectElement, Rc<SelectMenu>)>>,
 }
 
 impl WebViewDelegate for Delegate {
     fn notify_new_frame_ready(&self, _webview: WebView) {
         self.new_frame_ready.set(true);
+    }
+
+    /// Only drop-down lists are supported. Dropping any other control makes Servo carry on as if
+    /// the user had dismissed it.
+    fn show_embedder_control(&self, _webview: WebView, control: EmbedderControl) {
+        if let EmbedderControl::SelectElement(element) = control {
+            let menu = Rc::new(to_select_menu(&element));
+            self.select.replace(Some((element, menu)));
+        }
+    }
+
+    fn hide_embedder_control(&self, _webview: WebView, id: EmbedderControlId) {
+        let is_shown = matches!(&*self.select.borrow(), Some((element, _)) if element.id() == id);
+        if is_shown {
+            self.select.take();
+        }
     }
 
     /// Servo allows every navigation by default. Links and scripts are untrusted, so they get
@@ -45,6 +64,36 @@ fn is_navigation_allowed(url: &str) -> bool {
     // Blank and inline (`srcdoc`) documents carry no external content of their own.
     let without_fragment = url.split('#').next().unwrap_or_default();
     matches!(without_fragment, "about:blank" | "about:srcdoc") || validate_url(url).is_ok()
+}
+
+fn to_select_menu(element: &SelectElement) -> SelectMenu {
+    let to_option = |option: &SelectElementOption| SelectOption {
+        id: option.id,
+        label: option.label.clone(),
+        disabled: option.is_disabled,
+    };
+    let area = element.position();
+    SelectMenu {
+        x: area.min.x,
+        y: area.min.y,
+        width: area.width(),
+        height: area.height(),
+        items: element
+            .options()
+            .iter()
+            .map(|item| match item {
+                SelectElementOptionOrOptgroup::Option(option) => {
+                    SelectItem::Option(to_option(option))
+                }
+                SelectElementOptionOrOptgroup::Optgroup { label, options } => SelectItem::Group {
+                    label: label.clone(),
+                    options: options.iter().map(to_option).collect(),
+                },
+            })
+            .collect(),
+        selected: element.selected_options(),
+        multiple: element.allow_select_multiple(),
+    }
 }
 
 fn to_servo_point(point: Point) -> WebViewPoint {
@@ -304,6 +353,21 @@ impl WebEngine for ServoEngine {
 
     fn cursor(&self) -> Cursor {
         from_servo_cursor(self.webview.cursor())
+    }
+
+    fn select_menu(&self) -> Option<Rc<SelectMenu>> {
+        let select = self.delegate.select.borrow();
+        select.as_ref().map(|(_, menu)| menu.clone())
+    }
+
+    fn close_select_menu(&mut self, chosen: Option<Vec<usize>>) {
+        let select = self.delegate.select.take();
+        if let Some((mut element, _)) = select {
+            if let Some(chosen) = chosen {
+                element.select(chosen);
+            }
+            element.submit();
+        }
     }
 
     fn request_frame(&mut self) {
