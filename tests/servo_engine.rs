@@ -8,8 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use brisane::engine::{
-    Cursor, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, Point, ServoEngine,
-    WebEngine,
+    Cursor, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, Point, SelectItem,
+    ServoEngine, WebEngine,
 };
 
 const TITLE: &str = "Brisane test page";
@@ -21,7 +21,13 @@ const INPUT_PAGE: &str = r#"<!DOCTYPE html><html><head><title>input</title></hea
 <input id="field" style="position:absolute;left:0;top:0;width:200px;height:40px">
 <a href="file:///etc/passwd" style="position:absolute;left:0;top:50px;width:200px;height:40px">file</a>
 <a href="/" style="position:absolute;left:0;top:100px;width:200px;height:40px">home</a>
+<select id="list" style="position:absolute;left:0;top:150px;width:200px;height:40px">
+<option>first</option><optgroup label="group"><option disabled>second</option><option>third</option></optgroup>
+</select>
 <script>
+document.getElementById("list").addEventListener("change", event => {
+    document.title = "chose " + event.target.value;
+});
 const field = document.getElementById("field");
 field.addEventListener("focus", () => document.title = "focused");
 field.addEventListener("input", () => document.title = "typed " + field.value);
@@ -126,6 +132,37 @@ fn check_cursor(engine: &mut ServoEngine, x: f32, y: f32, cursor: Cursor) {
     });
 }
 
+/// Opens the list of `INPUT_PAGE`, dismisses it, then opens it again to choose an option.
+fn check_select(engine: &mut ServoEngine) {
+    let open = |engine: &mut ServoEngine| {
+        click(engine, 100.0, 340.0);
+        wait_until(engine, "the list", |e| e.select_menu().is_some());
+        engine.select_menu().expect("list")
+    };
+
+    let menu = open(engine);
+    assert_eq!((menu.x, menu.y), (0, 300));
+    assert_eq!((menu.width, menu.height), (400, 80));
+    assert!(!menu.multiple);
+    let [
+        SelectItem::Option(first),
+        SelectItem::Group { label, options },
+    ] = &menu.items[..]
+    else {
+        panic!("unexpected items: {:?}", menu.items);
+    };
+    assert_eq!(first.label, "first");
+    assert_eq!(menu.selected, [first.id]);
+    assert_eq!(label, "group");
+    assert!(options[0].disabled && !options[1].disabled);
+    engine.close_select_menu(None);
+    assert!(engine.select_menu().is_none());
+
+    open(engine);
+    engine.close_select_menu(Some(vec![options[1].id]));
+    wait_for_title(engine, "chose third");
+}
+
 /// Exercises `INPUT_PAGE` with a scale factor of 2: CSS positions are doubled.
 fn check_input(engine: &mut ServoEngine, root: &str) {
     engine.set_scale_factor(2.0);
@@ -169,6 +206,8 @@ fn check_input(engine: &mut ServoEngine, root: &str) {
         repeat: false,
         modifiers: Modifiers::default(),
     });
+
+    check_select(engine);
 
     // The click reaches the page but the navigation is refused.
     click(engine, 20.0, 120.0);
