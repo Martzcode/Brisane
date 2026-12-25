@@ -26,6 +26,10 @@ const field = document.getElementById("field");
 field.addEventListener("focus", () => document.title = "focused");
 field.addEventListener("input", () => document.title = "typed " + field.value);
 document.links[0].addEventListener("click", () => document.title = "file clicked");
+// Cancelled, so that running the tests never changes the clipboard of the machine.
+for (const type of ["copy", "cut", "paste"]) {
+    addEventListener(type, event => { event.preventDefault(); document.title = type; });
+}
 addEventListener("scroll", () => document.title = "scrolled " + (scrollY > 0));
 </script></body></html>"#;
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -101,12 +105,16 @@ fn click(engine: &mut ServoEngine, x: f32, y: f32) {
 }
 
 fn press(engine: &mut ServoEngine, key: Key) {
+    press_with(engine, key, Modifiers::default());
+}
+
+fn press_with(engine: &mut ServoEngine, key: Key, modifiers: Modifiers) {
     for pressed in [true, false] {
         engine.send_input(InputEvent::Key {
             key: key.clone(),
             pressed,
             repeat: false,
-            modifiers: Modifiers::default(),
+            modifiers,
         });
     }
 }
@@ -138,6 +146,29 @@ fn check_input(engine: &mut ServoEngine, root: &str) {
     wait_for_title(engine, "typed éa");
     press(engine, Key::Backspace);
     wait_for_title(engine, "typed é");
+
+    let command = Modifiers {
+        ctrl: !cfg!(target_os = "macos"),
+        meta: cfg!(target_os = "macos"),
+        ..Modifiers::default()
+    };
+    for (key, action) in [("c", "copy"), ("x", "cut"), ("v", "paste")] {
+        press_with(engine, Key::Character(key.into()), command);
+        wait_for_title(engine, action);
+    }
+    // Servo tracks the modifiers from key events: release it, or the clicks below would open
+    // links in a new tab.
+    let command_key = if command.meta {
+        Key::Meta
+    } else {
+        Key::Control
+    };
+    engine.send_input(InputEvent::Key {
+        key: command_key,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::default(),
+    });
 
     // The click reaches the page but the navigation is refused.
     click(engine, 20.0, 120.0);
@@ -187,22 +218,23 @@ fn loads_and_renders_a_local_page() {
     assert_eq!(state.url.as_deref(), Some(url.as_str()));
     assert!(!state.can_go_forward);
 
-    // Request frames until one comes back.
-    let mut frame: Option<Frame> = None;
-    wait_until(&mut engine, "a rendered frame", |e| {
+    // The page background is pure red. The first frames may still show the blank page that
+    // precedes it, so keep asking until the center pixel has the right color.
+    wait_until(&mut engine, "a red frame", |e| {
         e.request_frame();
-        frame = e.take_frame();
-        frame.is_some()
+        let Some(Frame {
+            width,
+            height,
+            rgba,
+        }) = e.take_frame()
+        else {
+            return false;
+        };
+        assert!(width > 0 && height > 0);
+        assert_eq!(rgba.len(), width as usize * height as usize * 4);
+        let center = ((height / 2 * width + width / 2) * 4) as usize;
+        rgba[center..center + 4] == [255, 0, 0, 255]
     });
-    let frame = frame.expect("frame");
-    assert!(frame.width > 0 && frame.height > 0);
-    assert_eq!(
-        frame.rgba.len(),
-        frame.width as usize * frame.height as usize * 4
-    );
-    // The page background is pure red: check the center pixel.
-    let center = ((frame.height / 2 * frame.width + frame.width / 2) * 4) as usize;
-    assert_eq!(&frame.rgba[center..center + 4], &[255, 0, 0, 255]);
 
     check_input(&mut engine, &url);
 }
