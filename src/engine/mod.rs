@@ -4,8 +4,12 @@
 //! a concrete engine (Servo or any other) may appear in this module, so that the engine can
 //! be replaced by writing a new adapter.
 
+mod cursor;
+mod input;
 mod servo_adapter;
 
+pub use cursor::Cursor;
+pub use input::{InputEvent, Key, Modifiers, MouseButton, Point};
 pub use servo_adapter::ServoEngine;
 
 use std::fmt;
@@ -58,9 +62,18 @@ pub trait WebEngine {
     fn go_forward(&mut self);
     /// Resizes the page viewport, in physical pixels.
     fn resize(&mut self, width: u32, height: u32);
+    /// Sets how many physical pixels make up one logical pixel (2.0 on most HiDPI screens).
+    /// Values that are not finite and positive are ignored.
+    fn set_scale_factor(&mut self, scale: f32);
+    /// Tells the page whether it receives keyboard input.
+    fn set_focused(&mut self, focused: bool);
+    /// Forwards a user input to the page.
+    fn send_input(&mut self, event: InputEvent);
     /// Lets the engine process pending events. Must be called regularly.
     fn poll(&mut self);
     fn state(&self) -> PageState;
+    /// The cursor the page wants while the pointer is over it.
+    fn cursor(&self) -> Cursor;
     /// Asks the engine to render the current page. The result is delivered by a later
     /// [`WebEngine::poll`] and retrieved with [`WebEngine::take_frame`].
     fn request_frame(&mut self);

@@ -5,6 +5,7 @@
 //! be replaced by writing a new adapter.
 
 mod egui_adapter;
+mod egui_input;
 
 pub use egui_adapter::EguiUi;
 

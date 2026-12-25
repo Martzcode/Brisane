@@ -6,11 +6,16 @@ use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use servo::{
-    DeviceIntRect, DeviceIntSize, LoadStatus, RenderingContext, Servo, ServoBuilder,
-    SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate,
+    Code, DeviceIntRect, DeviceIntSize, DevicePoint, KeyState, KeyboardEvent, LoadStatus, Location,
+    MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NamedKey,
+    NavigationRequest, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
+    WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
 
-use super::{EngineError, Frame, PageState, WebEngine, validate_url};
+use super::{
+    Cursor, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, PageState, Point,
+    WebEngine, validate_url,
+};
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -23,6 +28,170 @@ struct Delegate {
 impl WebViewDelegate for Delegate {
     fn notify_new_frame_ready(&self, _webview: WebView) {
         self.new_frame_ready.set(true);
+    }
+
+    /// Servo allows every navigation by default. Links and scripts are untrusted, so they get
+    /// the same restrictions as the address bar. This also covers iframes.
+    fn request_navigation(&self, _webview: WebView, request: NavigationRequest) {
+        if is_navigation_allowed(request.url.as_str()) {
+            request.allow();
+        } else {
+            request.deny();
+        }
+    }
+}
+
+fn is_navigation_allowed(url: &str) -> bool {
+    // Blank and inline (`srcdoc`) documents carry no external content of their own.
+    let without_fragment = url.split('#').next().unwrap_or_default();
+    matches!(without_fragment, "about:blank" | "about:srcdoc") || validate_url(url).is_ok()
+}
+
+fn to_servo_point(point: Point) -> WebViewPoint {
+    WebViewPoint::Device(DevicePoint::new(point.x, point.y))
+}
+
+fn to_servo_button(button: MouseButton) -> servo::MouseButton {
+    match button {
+        MouseButton::Left => servo::MouseButton::Primary,
+        MouseButton::Middle => servo::MouseButton::Auxiliary,
+        MouseButton::Right => servo::MouseButton::Secondary,
+        MouseButton::Back => servo::MouseButton::Back,
+        MouseButton::Forward => servo::MouseButton::Forward,
+    }
+}
+
+fn to_servo_modifiers(modifiers: Modifiers) -> servo::Modifiers {
+    let mut result = servo::Modifiers::empty();
+    result.set(servo::Modifiers::SHIFT, modifiers.shift);
+    result.set(servo::Modifiers::CONTROL, modifiers.ctrl);
+    result.set(servo::Modifiers::ALT, modifiers.alt);
+    result.set(servo::Modifiers::META, modifiers.meta);
+    result
+}
+
+fn to_servo_key(key: Key) -> servo::Key {
+    let named = match key {
+        Key::Character(text) => return servo::Key::Character(text),
+        Key::Enter => NamedKey::Enter,
+        Key::Tab => NamedKey::Tab,
+        Key::Backspace => NamedKey::Backspace,
+        Key::Delete => NamedKey::Delete,
+        Key::Insert => NamedKey::Insert,
+        Key::Escape => NamedKey::Escape,
+        Key::ArrowLeft => NamedKey::ArrowLeft,
+        Key::ArrowRight => NamedKey::ArrowRight,
+        Key::ArrowUp => NamedKey::ArrowUp,
+        Key::ArrowDown => NamedKey::ArrowDown,
+        Key::Home => NamedKey::Home,
+        Key::End => NamedKey::End,
+        Key::PageUp => NamedKey::PageUp,
+        Key::PageDown => NamedKey::PageDown,
+        Key::Function(number) => format!("F{number}")
+            .parse()
+            .unwrap_or(NamedKey::Unidentified),
+        Key::Shift => NamedKey::Shift,
+        Key::Control => NamedKey::Control,
+        Key::Alt => NamedKey::Alt,
+        Key::Meta => NamedKey::Meta,
+    };
+    servo::Key::Named(named)
+}
+
+fn from_servo_cursor(cursor: servo::Cursor) -> Cursor {
+    match cursor {
+        servo::Cursor::None => Cursor::None,
+        servo::Cursor::Default => Cursor::Default,
+        servo::Cursor::Pointer => Cursor::Pointer,
+        servo::Cursor::ContextMenu => Cursor::ContextMenu,
+        servo::Cursor::Help => Cursor::Help,
+        servo::Cursor::Progress => Cursor::Progress,
+        servo::Cursor::Wait => Cursor::Wait,
+        servo::Cursor::Cell => Cursor::Cell,
+        servo::Cursor::Crosshair => Cursor::Crosshair,
+        servo::Cursor::Text => Cursor::Text,
+        servo::Cursor::VerticalText => Cursor::VerticalText,
+        servo::Cursor::Alias => Cursor::Alias,
+        servo::Cursor::Copy => Cursor::Copy,
+        servo::Cursor::Move => Cursor::Move,
+        servo::Cursor::NoDrop => Cursor::NoDrop,
+        servo::Cursor::NotAllowed => Cursor::NotAllowed,
+        servo::Cursor::Grab => Cursor::Grab,
+        servo::Cursor::Grabbing => Cursor::Grabbing,
+        servo::Cursor::EResize => Cursor::EResize,
+        servo::Cursor::NResize => Cursor::NResize,
+        servo::Cursor::NeResize => Cursor::NeResize,
+        servo::Cursor::NwResize => Cursor::NwResize,
+        servo::Cursor::SResize => Cursor::SResize,
+        servo::Cursor::SeResize => Cursor::SeResize,
+        servo::Cursor::SwResize => Cursor::SwResize,
+        servo::Cursor::WResize => Cursor::WResize,
+        servo::Cursor::EwResize => Cursor::EwResize,
+        servo::Cursor::NsResize => Cursor::NsResize,
+        servo::Cursor::NeswResize => Cursor::NeswResize,
+        servo::Cursor::NwseResize => Cursor::NwseResize,
+        servo::Cursor::ColResize => Cursor::ColResize,
+        servo::Cursor::RowResize => Cursor::RowResize,
+        servo::Cursor::AllScroll => Cursor::AllScroll,
+        servo::Cursor::ZoomIn => Cursor::ZoomIn,
+        servo::Cursor::ZoomOut => Cursor::ZoomOut,
+    }
+}
+
+fn to_servo_event(event: InputEvent) -> servo::InputEvent {
+    match event {
+        InputEvent::MouseMoved(position) => {
+            servo::InputEvent::MouseMove(MouseMoveEvent::new(to_servo_point(position)))
+        }
+        InputEvent::MouseButton {
+            button,
+            pressed,
+            position,
+        } => servo::InputEvent::MouseButton(MouseButtonEvent::new(
+            if pressed {
+                MouseButtonAction::Down
+            } else {
+                MouseButtonAction::Up
+            },
+            to_servo_button(button),
+            to_servo_point(position),
+        )),
+        InputEvent::MouseLeft => {
+            servo::InputEvent::MouseLeftViewport(MouseLeftViewportEvent::default())
+        }
+        InputEvent::Wheel {
+            delta_x,
+            delta_y,
+            position,
+            modifiers,
+        } => servo::InputEvent::Wheel(WheelEvent::new(
+            WheelDelta {
+                x: delta_x.into(),
+                y: delta_y.into(),
+                z: 0.0,
+                mode: WheelMode::DeltaPixel,
+            },
+            to_servo_point(position),
+            to_servo_modifiers(modifiers),
+        )),
+        InputEvent::Key {
+            key,
+            pressed,
+            repeat,
+            modifiers,
+        } => servo::InputEvent::Keyboard(KeyboardEvent::new_without_event(
+            if pressed {
+                KeyState::Down
+            } else {
+                KeyState::Up
+            },
+            to_servo_key(key),
+            Code::Unidentified,
+            Location::Standard,
+            to_servo_modifiers(modifiers),
+            repeat,
+            false,
+        )),
     }
 }
 
@@ -100,6 +269,22 @@ impl WebEngine for ServoEngine {
         self.webview.resize(PhysicalSize::new(width, height));
     }
 
+    fn set_scale_factor(&mut self, scale: f32) {
+        if scale.is_finite() && scale > 0.0 {
+            let mut factor = self.webview.hidpi_scale_factor();
+            factor.0 = scale;
+            self.webview.set_hidpi_scale_factor(factor);
+        }
+    }
+
+    fn set_focused(&mut self, focused: bool) {
+        self.webview.set_focused(focused);
+    }
+
+    fn send_input(&mut self, event: InputEvent) {
+        self.webview.notify_input_event(to_servo_event(event));
+    }
+
     fn poll(&mut self) {
         self.servo.spin_event_loop();
     }
@@ -115,6 +300,10 @@ impl WebEngine for ServoEngine {
             can_go_back: self.webview.can_go_back(),
             can_go_forward: self.webview.can_go_forward(),
         }
+    }
+
+    fn cursor(&self) -> Cursor {
+        from_servo_cursor(self.webview.cursor())
     }
 
     fn request_frame(&mut self) {
@@ -139,5 +328,44 @@ impl WebEngine for ServoEngine {
 
     fn take_frame(&mut self) -> Option<Frame> {
         self.frame.take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_can_only_navigate_to_web_urls() {
+        for url in [
+            "https://example.com/",
+            "http://example.com/a#b",
+            "about:blank",
+            "about:blank#top",
+            "about:srcdoc",
+        ] {
+            assert!(is_navigation_allowed(url), "{url}");
+        }
+        for url in [
+            "file:///etc/passwd",
+            "data:text/html,hi",
+            "javascript:alert(1)",
+            "about:config",
+            "ftp://example.com/",
+        ] {
+            assert!(!is_navigation_allowed(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn function_keys_are_translated() {
+        assert_eq!(
+            to_servo_key(Key::Function(5)),
+            servo::Key::Named(NamedKey::F5)
+        );
+        assert_eq!(
+            to_servo_key(Key::Function(200)),
+            servo::Key::Named(NamedKey::Unidentified)
+        );
     }
 }

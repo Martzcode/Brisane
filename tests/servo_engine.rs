@@ -7,14 +7,31 @@ use std::net::TcpListener;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use brisane::engine::{EngineError, Frame, ServoEngine, WebEngine};
+use brisane::engine::{
+    Cursor, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, Point, ServoEngine,
+    WebEngine,
+};
 
 const TITLE: &str = "Brisane test page";
 const PAGE: &str = "<!DOCTYPE html><html><head><title>Brisane test page</title></head>\
                     <body style=\"margin:0;background:#ff0000\"></body></html>";
+/// Reports what it receives through its title.
+const INPUT_PAGE: &str = r#"<!DOCTYPE html><html><head><title>input</title></head>
+<body style="margin:0;height:5000px">
+<input id="field" style="position:absolute;left:0;top:0;width:200px;height:40px">
+<a href="file:///etc/passwd" style="position:absolute;left:0;top:50px;width:200px;height:40px">file</a>
+<a href="/" style="position:absolute;left:0;top:100px;width:200px;height:40px">home</a>
+<script>
+const field = document.getElementById("field");
+field.addEventListener("focus", () => document.title = "focused");
+field.addEventListener("input", () => document.title = "typed " + field.value);
+document.links[0].addEventListener("click", () => document.title = "file clicked");
+addEventListener("scroll", () => document.title = "scrolled " + (scrollY > 0));
+</script></body></html>"#;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Serves `PAGE` on a free local port and returns its URL.
+/// Serves `INPUT_PAGE` on `/input` and `PAGE` elsewhere, on a free local port. Returns the URL
+/// of the root.
 fn serve_page() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
@@ -24,13 +41,19 @@ fn serve_page() -> String {
             // One thread per connection: browsers may open idle connections.
             thread::spawn(move || {
                 let mut buf = [0u8; 4096];
-                if stream.read(&mut buf).unwrap_or(0) == 0 {
+                let read = stream.read(&mut buf).unwrap_or(0);
+                if read == 0 {
                     return;
                 }
+                let page = if buf[..read].starts_with(b"GET /input ") {
+                    INPUT_PAGE
+                } else {
+                    PAGE
+                };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
-                     Connection: close\r\n\r\n{PAGE}",
-                    PAGE.len()
+                     Connection: close\r\n\r\n{page}",
+                    page.len()
                 );
                 let _ = stream.write_all(response.as_bytes());
             });
@@ -54,6 +77,92 @@ fn wait_until(
         engine.poll();
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+fn wait_for_title(engine: &mut ServoEngine, title: &str) {
+    wait_until(engine, title, |e| {
+        // Hit testing relies on the last painted frame.
+        e.request_frame();
+        let state = e.state();
+        !state.loading && state.title.as_deref() == Some(title)
+    });
+}
+
+fn click(engine: &mut ServoEngine, x: f32, y: f32) {
+    let position = Point { x, y };
+    engine.send_input(InputEvent::MouseMoved(position));
+    for pressed in [true, false] {
+        engine.send_input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed,
+            position,
+        });
+    }
+}
+
+fn press(engine: &mut ServoEngine, key: Key) {
+    for pressed in [true, false] {
+        engine.send_input(InputEvent::Key {
+            key: key.clone(),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::default(),
+        });
+    }
+}
+
+fn check_cursor(engine: &mut ServoEngine, x: f32, y: f32, cursor: Cursor) {
+    engine.send_input(InputEvent::MouseMoved(Point { x, y }));
+    wait_until(engine, &format!("{cursor:?} cursor"), |e| {
+        e.cursor() == cursor
+    });
+}
+
+/// Exercises `INPUT_PAGE` with a scale factor of 2: CSS positions are doubled.
+fn check_input(engine: &mut ServoEngine, root: &str) {
+    engine.set_scale_factor(2.0);
+    engine.resize(800, 600);
+    engine.set_focused(true);
+    engine.load_url(&format!("{root}input")).expect("load_url");
+    wait_for_title(engine, "input");
+
+    check_cursor(engine, 100.0, 40.0, Cursor::Text);
+    check_cursor(engine, 20.0, 120.0, Cursor::Pointer);
+    check_cursor(engine, 700.0, 500.0, Cursor::Default);
+
+    click(engine, 100.0, 40.0);
+    wait_for_title(engine, "focused");
+    press(engine, Key::Character("é".into()));
+    wait_for_title(engine, "typed é");
+    press(engine, Key::Character("a".into()));
+    wait_for_title(engine, "typed éa");
+    press(engine, Key::Backspace);
+    wait_for_title(engine, "typed é");
+
+    // The click reaches the page but the navigation is refused.
+    click(engine, 20.0, 120.0);
+    wait_for_title(engine, "file clicked");
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(500) {
+        engine.poll();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(engine.state().url, Some(format!("{root}input")));
+
+    engine.send_input(InputEvent::Wheel {
+        delta_x: 0.0,
+        delta_y: -40.0,
+        position: Point { x: 400.0, y: 300.0 },
+        modifiers: Modifiers::default(),
+    });
+    wait_for_title(engine, "scrolled true");
+
+    // The page moved up by 40 physical pixels, and so did the link.
+    click(engine, 20.0, 180.0);
+    wait_for_title(engine, TITLE);
+    let state = engine.state();
+    assert_eq!(state.url.as_deref(), Some(root));
+    assert!(state.can_go_back);
 }
 
 #[test]
@@ -94,4 +203,6 @@ fn loads_and_renders_a_local_page() {
     // The page background is pure red: check the center pixel.
     let center = ((frame.height / 2 * frame.width + frame.width / 2) * 4) as usize;
     assert_eq!(&frame.rgba[center..center + 4], &[255, 0, 0, 255]);
+
+    check_input(&mut engine, &url);
 }

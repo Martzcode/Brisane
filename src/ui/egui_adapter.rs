@@ -1,9 +1,10 @@
-//! egui implementation of [`BrowserUi`]. This is the only place that uses egui types.
+//! egui implementation of [`BrowserUi`]. Only this module and `egui_input` use egui types.
 
 use std::time::Duration;
 
 use eframe::egui;
 
+use super::egui_input::{InputTranslator, to_cursor_icon};
 use super::{BrowserUi, UiError, normalize_address};
 use crate::engine::WebEngine;
 
@@ -30,6 +31,8 @@ struct BrowserApp {
     error: Option<String>,
     texture: Option<egui::TextureHandle>,
     viewport_size: (u32, u32),
+    input: InputTranslator,
+    focus_page: bool,
 }
 
 impl BrowserApp {
@@ -40,6 +43,8 @@ impl BrowserApp {
             error: None,
             texture: None,
             viewport_size: (0, 0),
+            input: InputTranslator::default(),
+            focus_page: false,
         }
     }
 
@@ -69,6 +74,7 @@ impl BrowserApp {
             if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 let url = normalize_address(&self.address);
                 self.error = self.engine.load_url(&url).err().map(|e| e.to_string());
+                self.focus_page = self.error.is_none();
             } else if !response.has_focus()
                 && let Some(url) = state.url
             {
@@ -80,8 +86,18 @@ impl BrowserApp {
         }
     }
 
+    fn show(&mut self, ui: &mut egui::Ui) {
+        self.engine.poll();
+        egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| self.page(ui));
+        ui.ctx().request_repaint_after(FRAME_INTERVAL);
+    }
+
     fn page(&mut self, ui: &mut egui::Ui) {
-        let available = ui.available_size();
+        let rect = ui.available_rect_before_wrap();
+        let available = rect.size();
         let scale = ui.ctx().pixels_per_point();
         let size = (
             (available.x * scale).round().max(1.0) as u32,
@@ -91,6 +107,9 @@ impl BrowserApp {
             self.viewport_size = size;
             self.engine.resize(size.0, size.1);
         }
+
+        self.engine.set_scale_factor(scale);
+        self.forward_input(ui, rect, scale);
 
         self.engine.request_frame();
         if let Some(frame) = self.engine.take_frame() {
@@ -110,18 +129,240 @@ impl BrowserApp {
             }
         }
         if let Some(texture) = &self.texture {
-            ui.add(egui::Image::new(texture).fit_to_exact_size(available));
+            ui.put(
+                rect,
+                egui::Image::new(texture).fit_to_exact_size(rect.size()),
+            );
+        }
+    }
+
+    /// Makes the page area behave as a focusable widget and hands its input to the engine.
+    fn forward_input(&mut self, ui: &mut egui::Ui, rect: egui::Rect, scale: f32) {
+        let response = ui.interact(
+            rect,
+            ui.scope_id().with("page"),
+            egui::Sense::click_and_drag(),
+        );
+        // Read before any focus change below, so that the Enter key that validated the address
+        // bar is not also typed into the page.
+        let had_focus = response.has_focus();
+        let pressed_on_page = ui.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(event, egui::Event::PointerButton { pos, pressed: true, .. }
+                    if rect.contains(*pos))
+            })
+        });
+        if pressed_on_page || std::mem::take(&mut self.focus_page) {
+            response.request_focus();
+        }
+        // Tab, arrows and Escape belong to the page while it has the focus.
+        ui.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+
+        let window_focused = ui.input(|i| i.focused);
+        self.engine
+            .set_focused(response.has_focus() && window_focused);
+        let events = ui.input(|i| {
+            self.input
+                .translate(&i.events, rect, scale, had_focus && window_focused)
+        });
+        for event in events {
+            self.engine.send_input(event);
+        }
+
+        // The page has no say on the cursor outside of its own area, unless a drag started there.
+        if response.hovered() || response.dragged() {
+            ui.ctx()
+                .set_cursor_icon(to_cursor_icon(self.engine.cursor()));
         }
     }
 }
 
 impl eframe::App for BrowserApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.engine.poll();
-        egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(ui, |ui| self.page(ui));
-        ui.ctx().request_repaint_after(FRAME_INTERVAL);
+        self.show(ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::engine::{Cursor, EngineError, Frame, InputEvent, Key, PageState};
+
+    #[derive(Default)]
+    struct Log {
+        loaded: Vec<String>,
+        focused: bool,
+        input: Vec<InputEvent>,
+    }
+
+    impl Log {
+        /// Keys pressed since the last call.
+        fn take_pressed_keys(&mut self) -> Vec<Key> {
+            std::mem::take(&mut self.input)
+                .into_iter()
+                .filter_map(|event| match event {
+                    InputEvent::Key {
+                        key, pressed: true, ..
+                    } => Some(key),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    struct FakeEngine(Rc<RefCell<Log>>);
+
+    impl WebEngine for FakeEngine {
+        fn load_url(&mut self, url: &str) -> Result<(), EngineError> {
+            self.0.borrow_mut().loaded.push(url.to_owned());
+            Ok(())
+        }
+        fn reload(&mut self) {}
+        fn go_back(&mut self) {}
+        fn go_forward(&mut self) {}
+        fn resize(&mut self, _width: u32, _height: u32) {}
+        fn set_scale_factor(&mut self, _scale: f32) {}
+        fn set_focused(&mut self, focused: bool) {
+            self.0.borrow_mut().focused = focused;
+        }
+        fn send_input(&mut self, event: InputEvent) {
+            self.0.borrow_mut().input.push(event);
+        }
+        fn poll(&mut self) {}
+        fn state(&self) -> PageState {
+            PageState::default()
+        }
+        fn cursor(&self) -> Cursor {
+            Cursor::Pointer
+        }
+        fn request_frame(&mut self) {}
+        fn take_frame(&mut self) -> Option<Frame> {
+            None
+        }
+    }
+
+    struct Harness {
+        ctx: egui::Context,
+        app: BrowserApp,
+        log: Rc<RefCell<Log>>,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let log = Rc::new(RefCell::new(Log::default()));
+            let mut harness = Self {
+                ctx: egui::Context::default(),
+                app: BrowserApp::new(Box::new(FakeEngine(log.clone()))),
+                log,
+            };
+            // Widgets only react to the pointer once they have been laid out.
+            harness.frame(vec![]);
+            harness
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::CursorIcon {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = self.ctx.run_ui(input, |ui| self.app.show(ui));
+            output.textures_delta.clear();
+            output.platform_output.cursor_icon
+        }
+
+        fn click(&mut self, x: f32, y: f32) {
+            let pos = egui::pos2(x, y);
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        }
+
+        fn press(&mut self, key: egui::Key) {
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_page_cursor_only_applies_over_the_page() {
+        let mut harness = Harness::new();
+        let mut hover = |x, y| {
+            harness.frame(vec![egui::Event::PointerMoved(egui::pos2(x, y))]);
+            harness.frame(vec![])
+        };
+        assert_eq!(hover(400.0, 300.0), egui::CursorIcon::PointingHand);
+        assert_eq!(hover(400.0, 14.0), egui::CursorIcon::Text);
+        assert_eq!(hover(18.0, 14.0), egui::CursorIcon::Default);
+    }
+
+    #[test]
+    fn validating_an_address_moves_the_focus_to_the_page() {
+        let mut harness = Harness::new();
+        harness.click(400.0, 14.0);
+        harness.frame(vec![egui::Event::Text("example.com".to_owned())]);
+        harness.press(egui::Key::Enter);
+
+        assert_eq!(harness.log.borrow().loaded, ["https://example.com"]);
+        assert!(harness.log.borrow().focused);
+        // Neither the address nor the Enter key that validated it reach the page.
+        assert_eq!(harness.log.borrow_mut().take_pressed_keys(), []);
+
+        harness.press(egui::Key::PageDown);
+        assert_eq!(
+            harness.log.borrow_mut().take_pressed_keys(),
+            [Key::PageDown]
+        );
+    }
+
+    #[test]
+    fn the_page_keeps_navigation_keys_until_the_address_bar_is_clicked() {
+        let mut harness = Harness::new();
+        harness.click(400.0, 300.0);
+        harness.log.borrow_mut().input.clear();
+
+        harness.press(egui::Key::Tab);
+        harness.press(egui::Key::ArrowUp);
+        harness.press(egui::Key::Escape);
+        harness.press(egui::Key::Enter);
+        assert_eq!(
+            harness.log.borrow_mut().take_pressed_keys(),
+            [Key::Tab, Key::ArrowUp, Key::Escape, Key::Enter]
+        );
+
+        harness.click(400.0, 14.0);
+        harness.frame(vec![egui::Event::Text("a".to_owned())]);
+        assert!(!harness.log.borrow().focused);
+        assert_eq!(harness.log.borrow_mut().take_pressed_keys(), []);
+        assert_eq!(harness.app.address, "a");
     }
 }
