@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use eframe::egui;
 
-use super::egui_input::InputTranslator;
+use super::egui_input::{InputTranslator, to_cursor_icon};
 use super::{BrowserUi, UiError, normalize_address};
 use crate::engine::WebEngine;
 
@@ -178,6 +178,12 @@ impl BrowserApp {
         for event in events {
             self.engine.send_input(event);
         }
+
+        // The page has no say on the cursor outside of its own area, unless a drag started there.
+        if response.hovered() || response.dragged() {
+            ui.ctx()
+                .set_cursor_icon(to_cursor_icon(self.engine.cursor()));
+        }
     }
 }
 
@@ -193,7 +199,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::engine::{EngineError, Frame, InputEvent, Key, PageState};
+    use crate::engine::{Cursor, EngineError, Frame, InputEvent, Key, PageState};
 
     #[derive(Default)]
     struct Log {
@@ -239,6 +245,9 @@ mod tests {
         fn state(&self) -> PageState {
             PageState::default()
         }
+        fn cursor(&self) -> Cursor {
+            Cursor::Pointer
+        }
         fn request_frame(&mut self) {}
         fn take_frame(&mut self) -> Option<Frame> {
             None
@@ -264,7 +273,7 @@ mod tests {
             harness
         }
 
-        fn frame(&mut self, events: Vec<egui::Event>) {
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::CursorIcon {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -275,6 +284,7 @@ mod tests {
             };
             let mut output = self.ctx.run_ui(input, |ui| self.app.show(ui));
             output.textures_delta.clear();
+            output.platform_output.cursor_icon
         }
 
         fn click(&mut self, x: f32, y: f32) {
@@ -301,6 +311,18 @@ mod tests {
                 }]);
             }
         }
+    }
+
+    #[test]
+    fn the_page_cursor_only_applies_over_the_page() {
+        let mut harness = Harness::new();
+        let mut hover = |x, y| {
+            harness.frame(vec![egui::Event::PointerMoved(egui::pos2(x, y))]);
+            harness.frame(vec![])
+        };
+        assert_eq!(hover(400.0, 300.0), egui::CursorIcon::PointingHand);
+        assert_eq!(hover(400.0, 14.0), egui::CursorIcon::Text);
+        assert_eq!(hover(18.0, 14.0), egui::CursorIcon::Default);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use eframe::egui;
 
-use crate::engine::{InputEvent, Key, Modifiers, MouseButton, Point};
+use crate::engine::{Cursor, InputEvent, Key, Modifiers, MouseButton, Point};
 
 /// Pixels scrolled by one wheel line, before applying the screen scale.
 const LINE_HEIGHT: f32 = 76.0;
@@ -207,6 +207,47 @@ fn to_modifiers(modifiers: egui::Modifiers) -> Modifiers {
         ctrl: modifiers.ctrl,
         alt: modifiers.alt,
         meta: modifiers.mac_cmd,
+    }
+}
+
+/// The windowing backend then maps the icon to the native cursor of the system.
+pub(super) fn to_cursor_icon(cursor: Cursor) -> egui::CursorIcon {
+    match cursor {
+        Cursor::None => egui::CursorIcon::None,
+        Cursor::Default => egui::CursorIcon::Default,
+        Cursor::Pointer => egui::CursorIcon::PointingHand,
+        Cursor::ContextMenu => egui::CursorIcon::ContextMenu,
+        Cursor::Help => egui::CursorIcon::Help,
+        Cursor::Progress => egui::CursorIcon::Progress,
+        Cursor::Wait => egui::CursorIcon::Wait,
+        Cursor::Cell => egui::CursorIcon::Cell,
+        Cursor::Crosshair => egui::CursorIcon::Crosshair,
+        Cursor::Text => egui::CursorIcon::Text,
+        Cursor::VerticalText => egui::CursorIcon::VerticalText,
+        Cursor::Alias => egui::CursorIcon::Alias,
+        Cursor::Copy => egui::CursorIcon::Copy,
+        Cursor::Move => egui::CursorIcon::Move,
+        Cursor::NoDrop => egui::CursorIcon::NoDrop,
+        Cursor::NotAllowed => egui::CursorIcon::NotAllowed,
+        Cursor::Grab => egui::CursorIcon::Grab,
+        Cursor::Grabbing => egui::CursorIcon::Grabbing,
+        Cursor::EResize => egui::CursorIcon::ResizeEast,
+        Cursor::NResize => egui::CursorIcon::ResizeNorth,
+        Cursor::NeResize => egui::CursorIcon::ResizeNorthEast,
+        Cursor::NwResize => egui::CursorIcon::ResizeNorthWest,
+        Cursor::SResize => egui::CursorIcon::ResizeSouth,
+        Cursor::SeResize => egui::CursorIcon::ResizeSouthEast,
+        Cursor::SwResize => egui::CursorIcon::ResizeSouthWest,
+        Cursor::WResize => egui::CursorIcon::ResizeWest,
+        Cursor::EwResize => egui::CursorIcon::ResizeHorizontal,
+        Cursor::NsResize => egui::CursorIcon::ResizeVertical,
+        Cursor::NeswResize => egui::CursorIcon::ResizeNeSw,
+        Cursor::NwseResize => egui::CursorIcon::ResizeNwSe,
+        Cursor::ColResize => egui::CursorIcon::ResizeColumn,
+        Cursor::RowResize => egui::CursorIcon::ResizeRow,
+        Cursor::AllScroll => egui::CursorIcon::AllScroll,
+        Cursor::ZoomIn => egui::CursorIcon::ZoomIn,
+        Cursor::ZoomOut => egui::CursorIcon::ZoomOut,
     }
 }
 

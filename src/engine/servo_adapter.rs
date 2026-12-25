@@ -13,8 +13,8 @@ use servo::{
 };
 
 use super::{
-    EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, PageState, Point, WebEngine,
-    validate_url,
+    Cursor, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, PageState, Point,
+    WebEngine, validate_url,
 };
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
@@ -96,6 +96,46 @@ fn to_servo_key(key: Key) -> servo::Key {
         Key::Meta => NamedKey::Meta,
     };
     servo::Key::Named(named)
+}
+
+fn from_servo_cursor(cursor: servo::Cursor) -> Cursor {
+    match cursor {
+        servo::Cursor::None => Cursor::None,
+        servo::Cursor::Default => Cursor::Default,
+        servo::Cursor::Pointer => Cursor::Pointer,
+        servo::Cursor::ContextMenu => Cursor::ContextMenu,
+        servo::Cursor::Help => Cursor::Help,
+        servo::Cursor::Progress => Cursor::Progress,
+        servo::Cursor::Wait => Cursor::Wait,
+        servo::Cursor::Cell => Cursor::Cell,
+        servo::Cursor::Crosshair => Cursor::Crosshair,
+        servo::Cursor::Text => Cursor::Text,
+        servo::Cursor::VerticalText => Cursor::VerticalText,
+        servo::Cursor::Alias => Cursor::Alias,
+        servo::Cursor::Copy => Cursor::Copy,
+        servo::Cursor::Move => Cursor::Move,
+        servo::Cursor::NoDrop => Cursor::NoDrop,
+        servo::Cursor::NotAllowed => Cursor::NotAllowed,
+        servo::Cursor::Grab => Cursor::Grab,
+        servo::Cursor::Grabbing => Cursor::Grabbing,
+        servo::Cursor::EResize => Cursor::EResize,
+        servo::Cursor::NResize => Cursor::NResize,
+        servo::Cursor::NeResize => Cursor::NeResize,
+        servo::Cursor::NwResize => Cursor::NwResize,
+        servo::Cursor::SResize => Cursor::SResize,
+        servo::Cursor::SeResize => Cursor::SeResize,
+        servo::Cursor::SwResize => Cursor::SwResize,
+        servo::Cursor::WResize => Cursor::WResize,
+        servo::Cursor::EwResize => Cursor::EwResize,
+        servo::Cursor::NsResize => Cursor::NsResize,
+        servo::Cursor::NeswResize => Cursor::NeswResize,
+        servo::Cursor::NwseResize => Cursor::NwseResize,
+        servo::Cursor::ColResize => Cursor::ColResize,
+        servo::Cursor::RowResize => Cursor::RowResize,
+        servo::Cursor::AllScroll => Cursor::AllScroll,
+        servo::Cursor::ZoomIn => Cursor::ZoomIn,
+        servo::Cursor::ZoomOut => Cursor::ZoomOut,
+    }
 }
 
 fn to_servo_event(event: InputEvent) -> servo::InputEvent {
@@ -260,6 +300,10 @@ impl WebEngine for ServoEngine {
             can_go_back: self.webview.can_go_back(),
             can_go_forward: self.webview.can_go_forward(),
         }
+    }
+
+    fn cursor(&self) -> Cursor {
+        from_servo_cursor(self.webview.cursor())
     }
 
     fn request_frame(&mut self) {

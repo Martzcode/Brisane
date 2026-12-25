@@ -4,9 +4,11 @@
 //! a concrete engine (Servo or any other) may appear in this module, so that the engine can
 //! be replaced by writing a new adapter.
 
+mod cursor;
 mod input;
 mod servo_adapter;
 
+pub use cursor::Cursor;
 pub use input::{InputEvent, Key, Modifiers, MouseButton, Point};
 pub use servo_adapter::ServoEngine;
 
@@ -70,6 +72,8 @@ pub trait WebEngine {
     /// Lets the engine process pending events. Must be called regularly.
     fn poll(&mut self);
     fn state(&self) -> PageState;
+    /// The cursor the page wants while the pointer is over it.
+    fn cursor(&self) -> Cursor;
     /// Asks the engine to render the current page. The result is delivered by a later
     /// [`WebEngine::poll`] and retrieved with [`WebEngine::take_frame`].
     fn request_frame(&mut self);

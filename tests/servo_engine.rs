@@ -8,7 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use brisane::engine::{
-    EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, Point, ServoEngine, WebEngine,
+    Cursor, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, Point, ServoEngine,
+    WebEngine,
 };
 
 const TITLE: &str = "Brisane test page";
@@ -110,6 +111,13 @@ fn press(engine: &mut ServoEngine, key: Key) {
     }
 }
 
+fn check_cursor(engine: &mut ServoEngine, x: f32, y: f32, cursor: Cursor) {
+    engine.send_input(InputEvent::MouseMoved(Point { x, y }));
+    wait_until(engine, &format!("{cursor:?} cursor"), |e| {
+        e.cursor() == cursor
+    });
+}
+
 /// Exercises `INPUT_PAGE` with a scale factor of 2: CSS positions are doubled.
 fn check_input(engine: &mut ServoEngine, root: &str) {
     engine.set_scale_factor(2.0);
@@ -117,6 +125,10 @@ fn check_input(engine: &mut ServoEngine, root: &str) {
     engine.set_focused(true);
     engine.load_url(&format!("{root}input")).expect("load_url");
     wait_for_title(engine, "input");
+
+    check_cursor(engine, 100.0, 40.0, Cursor::Text);
+    check_cursor(engine, 20.0, 120.0, Cursor::Pointer);
+    check_cursor(engine, 700.0, 500.0, Cursor::Default);
 
     click(engine, 100.0, 40.0);
     wait_for_title(engine, "focused");
