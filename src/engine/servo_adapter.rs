@@ -21,11 +21,20 @@ use super::{
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// A list closed sooner than this after opening was closed by Servo, not by the user.
+const EARLY_CLOSE: Duration = Duration::from_millis(100);
+
+struct OpenSelect {
+    element: SelectElement,
+    menu: Rc<SelectMenu>,
+    since: Instant,
+}
 
 #[derive(Default)]
 struct Delegate {
     new_frame_ready: Cell<bool>,
-    select: RefCell<Option<(SelectElement, Rc<SelectMenu>)>>,
+    select: RefCell<Option<OpenSelect>>,
+    select_closed_early: Cell<bool>,
 }
 
 impl WebViewDelegate for Delegate {
@@ -38,14 +47,19 @@ impl WebViewDelegate for Delegate {
     fn show_embedder_control(&self, _webview: WebView, control: EmbedderControl) {
         if let EmbedderControl::SelectElement(element) = control {
             let menu = Rc::new(to_select_menu(&element));
-            self.select.replace(Some((element, menu)));
+            self.select.replace(Some(OpenSelect {
+                element,
+                menu,
+                since: Instant::now(),
+            }));
         }
     }
 
     fn hide_embedder_control(&self, _webview: WebView, id: EmbedderControlId) {
-        let is_shown = matches!(&*self.select.borrow(), Some((element, _)) if element.id() == id);
-        if is_shown {
-            self.select.take();
+        let is_shown = matches!(&*self.select.borrow(), Some(open) if open.element.id() == id);
+        if is_shown && let Some(open) = self.select.take() {
+            self.select_closed_early
+                .set(open.since.elapsed() < EARLY_CLOSE);
         }
     }
 
@@ -251,9 +265,37 @@ pub struct ServoEngine {
     delegate: Rc<Delegate>,
     rendering_context: Rc<SoftwareRenderingContext>,
     frame: Option<Frame>,
+    /// Where the left button was last pressed, until that press has been replayed.
+    last_press: Option<Point>,
+    left_button_down: bool,
 }
 
 impl ServoEngine {
+    /// Works around a Servo bug: a `<select>` opens its list on press, then closes it when the
+    /// same press gives it the focus. Now that it has the focus, pressing again is enough.
+    fn reopen_select(&mut self) {
+        if !self.delegate.select_closed_early.take() {
+            return;
+        }
+        // Taking the position limits this to one attempt for each press of the user.
+        let Some(position) = self.last_press.take() else {
+            return;
+        };
+        let steps: &[bool] = if self.left_button_down {
+            &[false, true]
+        } else {
+            &[true, false]
+        };
+        for &pressed in steps {
+            self.webview
+                .notify_input_event(to_servo_event(InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed,
+                    position,
+                }));
+        }
+    }
+
     pub fn new() -> Result<Self, EngineError> {
         // Installing the provider fails if one is already installed, which is fine.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -288,6 +330,8 @@ impl ServoEngine {
             delegate,
             rendering_context,
             frame: None,
+            last_press: None,
+            left_button_down: false,
         })
     }
 }
@@ -331,11 +375,23 @@ impl WebEngine for ServoEngine {
     }
 
     fn send_input(&mut self, event: InputEvent) {
+        if let InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed,
+            position,
+        } = event
+        {
+            self.left_button_down = pressed;
+            if pressed {
+                self.last_press = Some(position);
+            }
+        }
         self.webview.notify_input_event(to_servo_event(event));
     }
 
     fn poll(&mut self) {
         self.servo.spin_event_loop();
+        self.reopen_select();
     }
 
     fn state(&self) -> PageState {
@@ -357,12 +413,12 @@ impl WebEngine for ServoEngine {
 
     fn select_menu(&self) -> Option<Rc<SelectMenu>> {
         let select = self.delegate.select.borrow();
-        select.as_ref().map(|(_, menu)| menu.clone())
+        select.as_ref().map(|open| open.menu.clone())
     }
 
     fn close_select_menu(&mut self, chosen: Option<Vec<usize>>) {
         let select = self.delegate.select.take();
-        if let Some((mut element, _)) = select {
+        if let Some(OpenSelect { mut element, .. }) = select {
             if let Some(chosen) = chosen {
                 element.select(chosen);
             }

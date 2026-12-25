@@ -136,7 +136,15 @@ fn check_cursor(engine: &mut ServoEngine, x: f32, y: f32, cursor: Cursor) {
 fn check_select(engine: &mut ServoEngine) {
     let open = |engine: &mut ServoEngine| {
         click(engine, 100.0, 340.0);
-        wait_until(engine, "the list", |e| e.select_menu().is_some());
+        // A single click must be enough, and the list must stay open.
+        let mut open_since = None;
+        wait_until(engine, "a list that stays open", |e| {
+            if e.select_menu().is_none() {
+                open_since = None;
+                return false;
+            }
+            open_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(300)
+        });
         engine.select_menu().expect("list")
     };
 
