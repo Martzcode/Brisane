@@ -187,22 +187,23 @@ fn loads_and_renders_a_local_page() {
     assert_eq!(state.url.as_deref(), Some(url.as_str()));
     assert!(!state.can_go_forward);
 
-    // Request frames until one comes back.
-    let mut frame: Option<Frame> = None;
-    wait_until(&mut engine, "a rendered frame", |e| {
+    // The page background is pure red. The first frames may still show the blank page that
+    // precedes it, so keep asking until the center pixel has the right color.
+    wait_until(&mut engine, "a red frame", |e| {
         e.request_frame();
-        frame = e.take_frame();
-        frame.is_some()
+        let Some(Frame {
+            width,
+            height,
+            rgba,
+        }) = e.take_frame()
+        else {
+            return false;
+        };
+        assert!(width > 0 && height > 0);
+        assert_eq!(rgba.len(), width as usize * height as usize * 4);
+        let center = ((height / 2 * width + width / 2) * 4) as usize;
+        rgba[center..center + 4] == [255, 0, 0, 255]
     });
-    let frame = frame.expect("frame");
-    assert!(frame.width > 0 && frame.height > 0);
-    assert_eq!(
-        frame.rgba.len(),
-        frame.width as usize * frame.height as usize * 4
-    );
-    // The page background is pure red: check the center pixel.
-    let center = ((frame.height / 2 * frame.width + frame.width / 2) * 4) as usize;
-    assert_eq!(&frame.rgba[center..center + 4], &[255, 0, 0, 255]);
 
     check_input(&mut engine, &url);
 }
