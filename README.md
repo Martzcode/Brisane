@@ -1,44 +1,101 @@
+<div align="center">
+
 # Brisane
 
-Brisane is a lightweight and secure web browser written in Rust.
+**A lightweight, security-focused web browser written in Rust.**
 
-> **Status:** early development. Brisane loads and displays web pages, and you can interact with them using the mouse and keyboard. Tabs, page dialogs and context menus are not supported yet.
+Powered by the [Servo](https://servo.org/) engine and [egui](https://github.com/emilk/egui), for Windows, macOS and Linux.
 
-## Goals
+[![CI](https://github.com/Martzcode/Brisane/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Martzcode/Brisane/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/Martzcode/Brisane)](https://github.com/Martzcode/Brisane/releases/latest)
+[![License](https://img.shields.io/github/license/Martzcode/Brisane)](LICENSE)
 
-- **Secure**: isolation of processes and untrusted content, no protection disabled by default, external input always treated as untrusted.
-- **Lightweight**: few dependencies, small memory and disk footprint, fast startup.
-- **Replaceable components**: the rendering engine and the UI toolkit are isolated behind project-owned traits so they can be swapped later.
+[Download](#installation) · [Features](#features) · [Roadmap](#roadmap) · [Contributing](#contributing)
 
-## Stack
+</div>
 
-- Language: [Rust](https://www.rust-lang.org/)
-- Rendering engine: [Servo](https://servo.org/)
-- User interface: [egui](https://github.com/emilk/egui)
+> [!WARNING]
+> Brisane is in early development. It is great for experimenting, but it is not ready to be your everyday browser, nor to handle sensitive accounts.
 
-Servo and egui are only used by dedicated adapter modules. The application core depends on abstractions, never directly on them.
+## Why Brisane?
 
-## Building
+- **Safe by default.** Web content is untrusted. Pages can only navigate to `http` and `https` addresses, and no security protection is turned off for convenience.
+- **Light.** Few dependencies, no bundled Chromium, and every addition is weighed against startup time and binary size.
+- **Built to last.** The engine and the interface sit behind the project's own traits, so either one can be replaced without rewriting the browser.
 
-Requires a recent stable Rust toolchain.
+## Features
+
+- Page rendering with Servo, a modern engine written in Rust
+- Mouse, wheel and keyboard input, including international keyboard layouts
+- Address bar, back, forward and reload
+- Text fields, drop-down lists and native cursors
+- Copy, cut and paste (pasting is not available on Linux yet)
+- HiDPI screens
+
+## Installation
+
+Download the file for your system from the [latest release](https://github.com/Martzcode/Brisane/releases/latest).
+
+| System | File | How to install |
+| --- | --- | --- |
+| Windows (x64) | `.exe` | Portable, run it directly |
+| Windows (x64) | `.msix` | Trust the `.cer` certificate from the same release, then open the package |
+| macOS (Apple Silicon) | `.dmg` | Drag Brisane to Applications |
+| Debian, Ubuntu (x64) | `.deb` | `sudo apt install ./brisane_*_amd64.deb` |
+| Fedora, openSUSE (x64) | `.rpm` | `sudo dnf install ./brisane-*.x86_64.rpm` or `sudo zypper install ./brisane-*.x86_64.rpm` |
+
+The macOS build is not notarized: the first time, macOS asks you to allow it in **System Settings > Privacy & Security**.
+
+## Roadmap
+
+- [ ] Tabs, and links that open in a new one
+- [ ] Page dialogs and context menus
+- [ ] Clear warnings for insecure pages and certificate errors
+- [ ] Process isolation and sandboxing of web content
+- [ ] Search from the address bar
+
+Ideas and bug reports are welcome in the [issues](https://github.com/Martzcode/Brisane/issues).
+
+## Building from source
+
+You need Rust 1.95 or newer and the usual native build tools (a C/C++ compiler, CMake and Python 3). The first build compiles Servo and takes a while.
 
 ```sh
-cargo build
-cargo run
+git clone https://github.com/Martzcode/Brisane.git
+cd Brisane
+cargo run --release
 ```
 
-## Development
+On Debian and Ubuntu, this script installs the required system packages:
 
-Before submitting changes, run:
+```sh
+bash .github/scripts/install-linux-deps.sh
+```
+
+## Architecture
+
+The core never depends on Servo or egui directly. Only the adapters do.
+
+| Path | Role |
+| --- | --- |
+| [`src/engine`](src/engine) | `WebEngine` trait, page state and input types |
+| [`src/engine/servo_adapter.rs`](src/engine/servo_adapter.rs) | Servo implementation of the engine |
+| [`src/ui`](src/ui) | `BrowserUi` trait and address handling |
+| [`src/ui/egui_adapter.rs`](src/ui/egui_adapter.rs) | egui implementation of the interface |
+| [`tests`](tests) | Integration tests against a real Servo instance |
+
+## Contributing
+
+Contributions are welcome. For anything significant, please open an issue first to discuss it. Before submitting a pull request, run:
 
 ```sh
 cargo fmt
-cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Contributor and agent conventions (branching, commits, security rules) are described in [agent.md](agent.md).
+Every pull request is checked on Linux, Windows and macOS. The project conventions are described in [agent.md](agent.md) (in French).
 
 ## License
 
-Licensed under the Apache License 2.0. See [LICENSE](LICENSE).
+Brisane is distributed under the [Apache License 2.0](LICENSE).
