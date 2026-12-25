@@ -1,6 +1,7 @@
 //! Servo implementation of [`WebEngine`]. This is the only place that uses Servo types.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -13,11 +14,11 @@ use servo::{
     ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
     WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
-use url::Url;
+use url::{Host, Url};
 
 use super::{
     Cursor, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, PageState, Point,
-    SelectItem, SelectMenu, SelectOption, Tab, TabId, WebEngine, validate_url,
+    Security, SelectItem, SelectMenu, SelectOption, Tab, TabId, WebEngine, validate_url,
 };
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
@@ -26,6 +27,8 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const EARLY_CLOSE: Duration = Duration::from_millis(100);
 /// How long after an action of the user a page may open a tab.
 const POPUP_DELAY: Duration = Duration::from_secs(5);
+/// Title of the page Servo shows instead of a site with an invalid certificate.
+const CERTIFICATE_ERROR_TITLE: &str = "Certificate error";
 
 struct ServoTab {
     id: TabId,
@@ -51,6 +54,8 @@ struct Shared {
     closed: RefCell<Vec<WebViewId>>,
     /// Last user action, until a page has used it to open a tab.
     last_action: Cell<Option<Instant>>,
+    /// Origins whose certificate was refused at least once since startup.
+    bad_certificates: RefCell<HashSet<String>>,
 }
 
 struct Delegate {
@@ -86,6 +91,19 @@ impl WebViewDelegate for Delegate {
             .delegate(delegate.clone())
             .build();
         self.shared.opened.borrow_mut().push((webview, delegate));
+    }
+
+    /// Servo does not report certificate errors, but shows its own page from which the user can
+    /// accept the certificate. The site then looks like any other, so remember it. A site using
+    /// the same title could only get itself flagged.
+    fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
+        if title.as_deref() == Some(CERTIFICATE_ERROR_TITLE)
+            && let Some(url) = webview.url()
+            && url.scheme() == "https"
+        {
+            let origin = url.origin().ascii_serialization();
+            self.shared.bad_certificates.borrow_mut().insert(origin);
+        }
     }
 
     fn notify_closed(&self, webview: WebView) {
@@ -125,6 +143,24 @@ impl WebViewDelegate for Delegate {
         } else {
             request.deny();
         }
+    }
+}
+
+fn security_of(url: &Url, bad_certificates: &HashSet<String>) -> Security {
+    let is_loopback = match url.host() {
+        Some(Host::Domain(name)) => name == "localhost" || name.ends_with(".localhost"),
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    };
+    match url.scheme() {
+        "https" if bad_certificates.contains(&url.origin().ascii_serialization()) => {
+            Security::InvalidCertificate
+        }
+        "https" => Security::Encrypted,
+        "about" => Security::Local,
+        "http" if is_loopback => Security::Local,
+        _ => Security::NotEncrypted,
     }
 }
 
@@ -449,6 +485,7 @@ impl ServoEngine {
             opened: RefCell::default(),
             closed: RefCell::default(),
             last_action: Cell::default(),
+            bad_certificates: RefCell::default(),
         });
         let delegate = Rc::new(Delegate::new(shared.clone()));
         let webview = WebViewBuilder::new(&servo, rendering_context.clone())
@@ -607,6 +644,12 @@ impl WebEngine for ServoEngine {
             ),
             can_go_back: self.active().webview.can_go_back(),
             can_go_forward: self.active().webview.can_go_forward(),
+            security: self
+                .active()
+                .webview
+                .url()
+                .map(|url| security_of(&url, &self.shared.bad_certificates.borrow()))
+                .unwrap_or_default(),
         }
     }
 
@@ -677,6 +720,25 @@ mod tests {
             "ftp://example.com/",
         ] {
             assert!(!is_navigation_allowed(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn security_depends_on_the_scheme_the_host_and_the_certificate() {
+        let bad = HashSet::from(["https://expired.example".to_owned()]);
+        for (url, expected) in [
+            ("https://example.com/", Security::Encrypted),
+            ("https://expired.example/page", Security::InvalidCertificate),
+            ("https://expired.example:8443/", Security::Encrypted),
+            ("http://example.com/", Security::NotEncrypted),
+            ("http://localhost.example.com/", Security::NotEncrypted),
+            ("http://localhost:8080/", Security::Local),
+            ("http://127.0.0.1/", Security::Local),
+            ("http://[::1]/", Security::Local),
+            ("about:blank", Security::Local),
+        ] {
+            let parsed = Url::parse(url).expect("url");
+            assert_eq!(security_of(&parsed, &bad), expected, "{url}");
         }
     }
 

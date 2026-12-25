@@ -9,7 +9,7 @@ use super::egui_input::{InputTranslator, to_cursor_icon};
 use super::egui_select::{SelectOutcome, SelectPopup};
 use super::egui_tabs::{self, TabAction};
 use super::{BrowserUi, UiError, normalize_address};
-use crate::engine::{TabId, WebEngine};
+use crate::engine::{Security, TabId, WebEngine};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -89,6 +89,8 @@ impl BrowserApp {
             if ui.add(icon_button(RELOAD_ICON)).clicked() {
                 self.engine.reload();
             }
+
+            security_badge(ui, state.security);
 
             let response = ui.add_sized(
                 [ui.available_width(), 24.0],
@@ -298,6 +300,27 @@ impl BrowserApp {
     }
 }
 
+/// Only warns when something is wrong. A padlock would suggest that the site itself is honest,
+/// which encryption says nothing about.
+fn security_badge(ui: &mut egui::Ui, security: Security) {
+    let (text, explanation) = match security {
+        Security::Local | Security::Encrypted => return,
+        Security::NotEncrypted => (
+            "Not secure",
+            "This connection is not encrypted. Others on the network can read or change what you \
+             see and send, so do not enter passwords or card numbers.",
+        ),
+        Security::InvalidCertificate => (
+            "Certificate not verified",
+            "The identity of this site could not be verified. Someone may be impersonating it.",
+        ),
+    };
+    let text = egui::RichText::new(text)
+        .strong()
+        .color(ui.visuals().error_fg_color);
+    ui.label(text).on_hover_text(explanation);
+}
+
 /// A blank tab shows an empty address bar, ready to be filled.
 fn displayed_address(url: String) -> String {
     if url == "about:blank" {
@@ -340,6 +363,7 @@ mod tests {
         focused: bool,
         /// Whether the page was ever told it lost the focus since this was last reset.
         lost_focus: bool,
+        security: Security,
         /// Extra tabs, besides tab 0.
         tabs: Vec<u64>,
         active: u64,
@@ -417,7 +441,10 @@ mod tests {
         }
         fn poll(&mut self) {}
         fn state(&self) -> PageState {
-            PageState::default()
+            PageState {
+                security: self.0.borrow().security,
+                ..PageState::default()
+            }
         }
         fn cursor(&self) -> Cursor {
             Cursor::Pointer
@@ -453,6 +480,21 @@ mod tests {
             // Widgets only react to the pointer once they have been laid out.
             harness.frame(vec![]);
             harness
+        }
+
+        /// All the text currently on screen.
+        fn text(&mut self) -> String {
+            let input = egui::RawInput::default();
+            let mut output = self.ctx.run_ui(input, |ui| self.app.show(ui));
+            output.textures_delta.clear();
+            let mut text = String::new();
+            for clipped in output.shapes {
+                if let egui::Shape::Text(shape) = clipped.shape {
+                    text.push_str(shape.galley.text());
+                    text.push('\n');
+                }
+            }
+            text
         }
 
         fn frame(&mut self, events: Vec<egui::Event>) -> egui::CursorIcon {
@@ -632,6 +674,30 @@ mod tests {
         harness.log.borrow_mut().active = 1;
         harness.frame(vec![]);
         assert_eq!(harness.app.tab, TabId(1));
+    }
+
+    #[test]
+    fn the_toolbar_warns_about_untrusted_connections() {
+        let mut harness = Harness::new();
+        for (security, warning) in [
+            (Security::Local, None),
+            (Security::Encrypted, None),
+            (Security::NotEncrypted, Some("Not secure")),
+            (
+                Security::InvalidCertificate,
+                Some("Certificate not verified"),
+            ),
+        ] {
+            harness.log.borrow_mut().security = security;
+            let text = harness.text();
+            for candidate in ["Not secure", "Certificate not verified"] {
+                assert_eq!(
+                    text.contains(candidate),
+                    warning == Some(candidate),
+                    "{text}"
+                );
+            }
+        }
     }
 
     #[test]
