@@ -2,7 +2,7 @@
 
 Brisane is a lightweight and secure web browser written in Rust.
 
-> **Status:** early development. The project is currently an empty Cargo skeleton; there is no usable browser yet.
+> **Status:** early development. Brisane loads and displays web pages, and you can interact with them using the mouse and keyboard. Tabs, page dialogs, context menus and page clipboard shortcuts are not supported yet.
 
 ## Goals
 
