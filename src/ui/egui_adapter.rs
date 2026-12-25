@@ -10,6 +10,16 @@ use crate::engine::WebEngine;
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
+const BACK_ICON: &str = "←";
+const FORWARD_ICON: &str = "→";
+const RELOAD_ICON: &str = "↻";
+
+/// The emoji fonts of egui are left out to keep the binary small, and among the remaining ones
+/// only the monospace font has arrows.
+fn icon_button(icon: &str) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(icon).monospace())
+}
+
 /// [`BrowserUi`] backed by egui, running in a native window.
 #[derive(Default)]
 pub struct EguiUi;
@@ -33,6 +43,8 @@ struct BrowserApp {
     viewport_size: (u32, u32),
     input: InputTranslator,
     focus_page: bool,
+    /// The address bar just got the focus and its content is still to be selected.
+    select_address: bool,
 }
 
 impl BrowserApp {
@@ -45,6 +57,7 @@ impl BrowserApp {
             viewport_size: (0, 0),
             input: InputTranslator::default(),
             focus_page: false,
+            select_address: false,
         }
     }
 
@@ -52,18 +65,18 @@ impl BrowserApp {
         let state = self.engine.state();
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(state.can_go_back, egui::Button::new("⬅"))
+                .add_enabled(state.can_go_back, icon_button(BACK_ICON))
                 .clicked()
             {
                 self.engine.go_back();
             }
             if ui
-                .add_enabled(state.can_go_forward, egui::Button::new("➡"))
+                .add_enabled(state.can_go_forward, icon_button(FORWARD_ICON))
                 .clicked()
             {
                 self.engine.go_forward();
             }
-            if ui.button("⟳").clicked() {
+            if ui.add(icon_button(RELOAD_ICON)).clicked() {
                 self.engine.reload();
             }
 
@@ -71,6 +84,7 @@ impl BrowserApp {
                 [ui.available_width(), 24.0],
                 egui::TextEdit::singleline(&mut self.address).hint_text("Enter an address"),
             );
+            self.select_address_on_focus(ui, &response);
             if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 let url = normalize_address(&self.address);
                 self.error = self.engine.load_url(&url).err().map(|e| e.to_string());
@@ -83,6 +97,28 @@ impl BrowserApp {
         });
         if let Some(error) = &self.error {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
+    }
+
+    /// Selects the whole address when the bar gets the focus, so that typing replaces it.
+    fn select_address_on_focus(&mut self, ui: &egui::Ui, response: &egui::Response) {
+        if response.gained_focus() {
+            self.select_address = true;
+        }
+        // The text field moves its cursor while the button is down: wait for the release, and
+        // leave the selection alone if the user is making their own by dragging.
+        if response.dragged() && response.drag_delta() != egui::Vec2::ZERO {
+            self.select_address = false;
+        }
+        if self.select_address && !response.is_pointer_button_down_on() {
+            self.select_address = false;
+            let mut state = egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::select_all_str(
+                    &self.address,
+                )));
+            state.store(ui.ctx(), response.id);
         }
     }
 
@@ -311,6 +347,36 @@ mod tests {
                 }]);
             }
         }
+    }
+
+    #[test]
+    fn toolbar_icons_exist_in_the_bundled_fonts() {
+        let harness = Harness::new();
+        for icon in [BACK_ICON, FORWARD_ICON, RELOAD_ICON] {
+            let font = egui::FontId::monospace(14.0);
+            assert!(
+                harness.ctx.fonts_mut(|f| f.has_glyphs(&font, icon)),
+                "{icon}"
+            );
+        }
+    }
+
+    #[test]
+    fn focusing_the_address_bar_selects_its_content_once() {
+        let mut harness = Harness::new();
+        harness.app.address = "https://old.example".to_owned();
+        harness.click(700.0, 14.0);
+        harness.frame(vec![egui::Event::Text("new".to_owned())]);
+        assert_eq!(harness.app.address, "new");
+
+        // Let half a second pass, otherwise the next click counts as a double click.
+        for _ in 0..30 {
+            harness.frame(vec![]);
+        }
+        // Clicking again only moves the cursor.
+        harness.click(700.0, 14.0);
+        harness.frame(vec![egui::Event::Text(".org".to_owned())]);
+        assert_eq!(harness.app.address, "new.org");
     }
 
     #[test]
