@@ -204,10 +204,14 @@ impl BrowserApp {
         // Read before any focus change below, so that the Enter key that validated the address
         // bar is not also typed into the page.
         let had_focus = response.has_focus();
+        // An open list takes over the input. It is drawn over the page, so egui takes the focus
+        // away from the page when an option is clicked. Keep it: Servo closes the list and ignores
+        // the choice as soon as the element loses the focus.
+        let list_open = self.select_popup.is_some();
         let pressed_on_page = ui.input(|i| {
             i.events.iter().any(|event| {
-                matches!(event, egui::Event::PointerButton { pos, pressed: true, .. }
-                    if rect.contains(*pos))
+                matches!(event, egui::Event::PointerButton { pos, pressed, .. }
+                    if rect.contains(*pos) && (*pressed || list_open))
             })
         });
         if pressed_on_page || std::mem::take(&mut self.focus_page) {
@@ -229,9 +233,7 @@ impl BrowserApp {
         let window_focused = ui.input(|i| i.focused);
         self.engine
             .set_focused(response.has_focus() && window_focused);
-        // An open list takes over the input. The page still gets the release of what was pressed
-        // before the list appeared.
-        let list_open = self.select_popup.is_some();
+        // The page still gets the release of what was pressed before the list appeared.
         let events = ui.input(|i| {
             let mut events = i.events.clone();
             if list_open {
@@ -283,6 +285,8 @@ mod tests {
     struct Log {
         loaded: Vec<String>,
         focused: bool,
+        /// Whether the page was ever told it lost the focus since this was last reset.
+        lost_focus: bool,
         input: Vec<InputEvent>,
         select_menu: Option<Rc<SelectMenu>>,
         closed_with: Option<Option<Vec<usize>>>,
@@ -316,7 +320,9 @@ mod tests {
         fn resize(&mut self, _width: u32, _height: u32) {}
         fn set_scale_factor(&mut self, _scale: f32) {}
         fn set_focused(&mut self, focused: bool) {
-            self.0.borrow_mut().focused = focused;
+            let mut log = self.0.borrow_mut();
+            log.lost_focus |= log.focused && !focused;
+            log.focused = focused;
         }
         fn send_input(&mut self, event: InputEvent) {
             self.0.borrow_mut().input.push(event);
@@ -458,8 +464,11 @@ mod tests {
     fn a_list_option_is_chosen_with_a_click() {
         let (mut harness, page_top) = open_list(false);
         // The first row is right under the element, which ends at y = 130 in the page.
+        harness.log.borrow_mut().lost_focus = false;
         harness.click(150.0, page_top + 130.0 + 16.0);
         let log = harness.log.borrow();
+        // Servo ignores the choice if the element loses the focus before receiving it.
+        assert!(!log.lost_focus);
         assert_eq!(log.closed_with, Some(Some(vec![0])));
         assert!(log.input.is_empty(), "{:?}", log.input);
     }
