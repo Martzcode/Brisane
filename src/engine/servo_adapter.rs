@@ -6,23 +6,35 @@ use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use servo::{
-    Code, DeviceIntRect, DeviceIntSize, DevicePoint, EmbedderControl, EmbedderControlId, KeyState,
-    KeyboardEvent, LoadStatus, Location, MouseButtonAction, MouseButtonEvent,
-    MouseLeftViewportEvent, MouseMoveEvent, NamedKey, NavigationRequest, RenderingContext,
-    SelectElement, SelectElementOption, SelectElementOptionOrOptgroup, Servo, ServoBuilder,
-    SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta,
-    WheelEvent, WheelMode,
+    Code, CreateNewWebViewRequest, DeviceIntRect, DeviceIntSize, DevicePoint, EmbedderControl,
+    EmbedderControlId, KeyState, KeyboardEvent, LoadStatus, Location, MouseButtonAction,
+    MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NamedKey, NavigationRequest,
+    RenderingContext, SelectElement, SelectElementOption, SelectElementOptionOrOptgroup, Servo,
+    ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
+    WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
+use url::Url;
 
 use super::{
     Cursor, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, PageState, Point,
-    SelectItem, SelectMenu, SelectOption, WebEngine, validate_url,
+    SelectItem, SelectMenu, SelectOption, Tab, TabId, WebEngine, validate_url,
 };
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// A list closed sooner than this after opening was closed by Servo, not by the user.
 const EARLY_CLOSE: Duration = Duration::from_millis(100);
+/// How long after an action of the user a page may open a tab.
+const POPUP_DELAY: Duration = Duration::from_secs(5);
+
+struct ServoTab {
+    id: TabId,
+    webview: WebView,
+    delegate: Rc<Delegate>,
+    /// Servo loses a load requested before the initial blank page is ready.
+    ready: bool,
+    pending_load: Option<Url>,
+}
 
 struct OpenSelect {
     element: SelectElement,
@@ -30,14 +42,56 @@ struct OpenSelect {
     since: Instant,
 }
 
-#[derive(Default)]
+/// State shared between the engine and the callbacks of every tab.
+struct Shared {
+    rendering_context: Rc<SoftwareRenderingContext>,
+    /// Tabs opened by pages, waiting for the next poll to be added.
+    opened: RefCell<Vec<(WebView, Rc<Delegate>)>>,
+    /// Tabs that closed themselves.
+    closed: RefCell<Vec<WebViewId>>,
+    /// Last user action, until a page has used it to open a tab.
+    last_action: Cell<Option<Instant>>,
+}
+
 struct Delegate {
+    shared: Rc<Shared>,
     new_frame_ready: Cell<bool>,
     select: RefCell<Option<OpenSelect>>,
     select_closed_early: Cell<bool>,
 }
 
+impl Delegate {
+    fn new(shared: Rc<Shared>) -> Self {
+        Self {
+            shared,
+            new_frame_ready: Cell::default(),
+            select: RefCell::default(),
+            select_closed_early: Cell::default(),
+        }
+    }
+}
+
 impl WebViewDelegate for Delegate {
+    /// Servo does not block popups: allow one tab for each action of the user, and only if the
+    /// page asks soon enough. Dropping the request denies it.
+    fn request_create_new(&self, parent: WebView, request: CreateNewWebViewRequest) {
+        let recent = |action: Instant| action.elapsed() < POPUP_DELAY;
+        if !self.shared.last_action.take().is_some_and(recent) {
+            return;
+        }
+        let delegate = Rc::new(Delegate::new(self.shared.clone()));
+        let webview = request
+            .builder(self.shared.rendering_context.clone())
+            .hidpi_scale_factor(parent.hidpi_scale_factor())
+            .delegate(delegate.clone())
+            .build();
+        self.shared.opened.borrow_mut().push((webview, delegate));
+    }
+
+    fn notify_closed(&self, webview: WebView) {
+        self.shared.closed.borrow_mut().push(webview.id());
+    }
+
     fn notify_new_frame_ready(&self, _webview: WebView) {
         self.new_frame_ready.set(true);
     }
@@ -261,9 +315,11 @@ fn to_servo_event(event: InputEvent) -> servo::InputEvent {
 /// [`WebEngine`] backed by Servo, rendering offscreen with the software renderer.
 pub struct ServoEngine {
     servo: Servo,
-    webview: WebView,
-    delegate: Rc<Delegate>,
-    rendering_context: Rc<SoftwareRenderingContext>,
+    shared: Rc<Shared>,
+    /// Never empty.
+    tabs: Vec<ServoTab>,
+    active: usize,
+    next_id: u64,
     frame: Option<Frame>,
     /// Where the left button was last pressed, until that press has been replayed.
     last_press: Option<Point>,
@@ -271,10 +327,88 @@ pub struct ServoEngine {
 }
 
 impl ServoEngine {
+    fn active(&self) -> &ServoTab {
+        &self.tabs[self.active]
+    }
+
+    fn next_id(&mut self) -> TabId {
+        self.next_id += 1;
+        TabId(self.next_id)
+    }
+
+    fn position(&self, id: TabId) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.id == id)
+    }
+
+    /// Adds a tab next to the active one and switches to it.
+    fn insert_tab(&mut self, webview: WebView, delegate: Rc<Delegate>, ready: bool) {
+        let tab = ServoTab {
+            id: self.next_id(),
+            webview,
+            delegate,
+            ready,
+            pending_load: None,
+        };
+        let index = self.active + 1;
+        self.tabs.insert(index, tab);
+        self.activate(index);
+    }
+
+    /// Shows a tab and puts the previous one to sleep.
+    fn activate(&mut self, index: usize) {
+        if index != self.active {
+            let previous = self.active();
+            previous.webview.set_focused(false);
+            previous.webview.hide();
+        }
+        self.active = index;
+        self.frame = None;
+        self.last_press = None;
+        self.active().webview.show();
+    }
+
+    fn remove_tab(&mut self, index: usize) {
+        if self.tabs.len() == 1 {
+            self.open_tab();
+        }
+        if index == self.active {
+            let neighbour = if index + 1 < self.tabs.len() {
+                index + 1
+            } else {
+                index - 1
+            };
+            self.activate(neighbour);
+        }
+        self.tabs.remove(index);
+        if index < self.active {
+            self.active -= 1;
+        }
+    }
+
+    /// Applies what pages asked for during the last event loop turn.
+    fn update_tabs(&mut self) {
+        for tab in &mut self.tabs {
+            if !tab.ready && tab.webview.load_status() == LoadStatus::Complete {
+                tab.ready = true;
+                if let Some(url) = tab.pending_load.take() {
+                    tab.webview.load(url);
+                }
+            }
+        }
+        for (webview, delegate) in self.shared.opened.take() {
+            self.insert_tab(webview, delegate, true);
+        }
+        for id in self.shared.closed.take() {
+            if let Some(index) = self.tabs.iter().position(|tab| tab.webview.id() == id) {
+                self.remove_tab(index);
+            }
+        }
+    }
+
     /// Works around a Servo bug: a `<select>` opens its list on press, then closes it when the
     /// same press gives it the focus. Now that it has the focus, pressing again is enough.
     fn reopen_select(&mut self) {
-        if !self.delegate.select_closed_early.take() {
+        if !self.active().delegate.select_closed_early.take() {
             return;
         }
         // Taking the position limits this to one attempt for each press of the user.
@@ -287,7 +421,8 @@ impl ServoEngine {
             &[true, false]
         };
         for &pressed in steps {
-            self.webview
+            self.active()
+                .webview
                 .notify_input_event(to_servo_event(InputEvent::MouseButton {
                     button: MouseButton::Left,
                     pressed,
@@ -309,7 +444,13 @@ impl ServoEngine {
             .map_err(|e| EngineError::Backend(format!("{e:?}")))?;
 
         let servo = ServoBuilder::default().build();
-        let delegate = Rc::new(Delegate::default());
+        let shared = Rc::new(Shared {
+            rendering_context: rendering_context.clone(),
+            opened: RefCell::default(),
+            closed: RefCell::default(),
+            last_action: Cell::default(),
+        });
+        let delegate = Rc::new(Delegate::new(shared.clone()));
         let webview = WebViewBuilder::new(&servo, rendering_context.clone())
             .delegate(delegate.clone())
             .build();
@@ -326,9 +467,16 @@ impl ServoEngine {
 
         Ok(Self {
             servo,
-            webview,
-            delegate,
-            rendering_context,
+            shared,
+            tabs: vec![ServoTab {
+                id: TabId(0),
+                webview,
+                delegate,
+                ready: true,
+                pending_load: None,
+            }],
+            active: 0,
+            next_id: 0,
             frame: None,
             last_press: None,
             left_button_down: false,
@@ -337,44 +485,96 @@ impl ServoEngine {
 }
 
 impl WebEngine for ServoEngine {
+    fn tabs(&self) -> Vec<Tab> {
+        self.tabs
+            .iter()
+            .map(|tab| Tab {
+                id: tab.id,
+                url: tab.webview.url().map(|url| url.to_string()),
+                title: tab.webview.page_title(),
+            })
+            .collect()
+    }
+
+    fn active_tab(&self) -> TabId {
+        self.active().id
+    }
+
+    fn open_tab(&mut self) {
+        let delegate = Rc::new(Delegate::new(self.shared.clone()));
+        let webview = WebViewBuilder::new(&self.servo, self.shared.rendering_context.clone())
+            .hidpi_scale_factor(self.active().webview.hidpi_scale_factor())
+            .delegate(delegate.clone())
+            .build();
+        self.insert_tab(webview, delegate, false);
+    }
+
+    fn select_tab(&mut self, id: TabId) {
+        if let Some(index) = self.position(id)
+            && index != self.active
+        {
+            self.activate(index);
+        }
+    }
+
+    fn close_tab(&mut self, id: TabId) {
+        if let Some(index) = self.position(id) {
+            self.remove_tab(index);
+        }
+    }
+
     fn load_url(&mut self, url: &str) -> Result<(), EngineError> {
-        self.webview.load(validate_url(url)?);
+        let url = validate_url(url)?;
+        let tab = &mut self.tabs[self.active];
+        if tab.ready {
+            tab.webview.load(url);
+        } else {
+            tab.pending_load = Some(url);
+        }
         Ok(())
     }
 
     fn reload(&mut self) {
-        self.webview.reload();
+        self.active().webview.reload();
     }
 
     fn go_back(&mut self) {
-        if self.webview.can_go_back() {
-            self.webview.go_back(1);
+        if self.active().webview.can_go_back() {
+            self.active().webview.go_back(1);
         }
     }
 
     fn go_forward(&mut self) {
-        if self.webview.can_go_forward() {
-            self.webview.go_forward(1);
+        if self.active().webview.can_go_forward() {
+            self.active().webview.go_forward(1);
         }
     }
 
     fn resize(&mut self, width: u32, height: u32) {
-        self.webview.resize(PhysicalSize::new(width, height));
+        self.active()
+            .webview
+            .resize(PhysicalSize::new(width, height));
     }
 
     fn set_scale_factor(&mut self, scale: f32) {
         if scale.is_finite() && scale > 0.0 {
-            let mut factor = self.webview.hidpi_scale_factor();
+            let mut factor = self.active().webview.hidpi_scale_factor();
             factor.0 = scale;
-            self.webview.set_hidpi_scale_factor(factor);
+            self.active().webview.set_hidpi_scale_factor(factor);
         }
     }
 
     fn set_focused(&mut self, focused: bool) {
-        self.webview.set_focused(focused);
+        self.active().webview.set_focused(focused);
     }
 
     fn send_input(&mut self, event: InputEvent) {
+        if matches!(
+            event,
+            InputEvent::MouseButton { pressed: true, .. } | InputEvent::Key { pressed: true, .. }
+        ) {
+            self.shared.last_action.set(Some(Instant::now()));
+        }
         if let InputEvent::MouseButton {
             button: MouseButton::Left,
             pressed,
@@ -386,38 +586,41 @@ impl WebEngine for ServoEngine {
                 self.last_press = Some(position);
             }
         }
-        self.webview.notify_input_event(to_servo_event(event));
+        self.active()
+            .webview
+            .notify_input_event(to_servo_event(event));
     }
 
     fn poll(&mut self) {
         self.servo.spin_event_loop();
+        self.update_tabs();
         self.reopen_select();
     }
 
     fn state(&self) -> PageState {
         PageState {
-            url: self.webview.url().map(|u| u.to_string()),
-            title: self.webview.page_title(),
+            url: self.active().webview.url().map(|u| u.to_string()),
+            title: self.active().webview.page_title(),
             loading: !matches!(
-                self.webview.load_status(),
+                self.active().webview.load_status(),
                 LoadStatus::Complete | LoadStatus::Stopped
             ),
-            can_go_back: self.webview.can_go_back(),
-            can_go_forward: self.webview.can_go_forward(),
+            can_go_back: self.active().webview.can_go_back(),
+            can_go_forward: self.active().webview.can_go_forward(),
         }
     }
 
     fn cursor(&self) -> Cursor {
-        from_servo_cursor(self.webview.cursor())
+        from_servo_cursor(self.active().webview.cursor())
     }
 
     fn select_menu(&self) -> Option<Rc<SelectMenu>> {
-        let select = self.delegate.select.borrow();
+        let select = self.active().delegate.select.borrow();
         select.as_ref().map(|open| open.menu.clone())
     }
 
     fn close_select_menu(&mut self, chosen: Option<Vec<usize>>) {
-        let select = self.delegate.select.take();
+        let select = self.active().delegate.select.take();
         if let Some(OpenSelect { mut element, .. }) = select {
             if let Some(chosen) = chosen {
                 element.select(chosen);
@@ -427,17 +630,17 @@ impl WebEngine for ServoEngine {
     }
 
     fn request_frame(&mut self) {
-        if !self.delegate.new_frame_ready.replace(false) {
+        if !self.active().delegate.new_frame_ready.replace(false) {
             return;
         }
-        self.webview.paint();
+        self.active().webview.paint();
         // Read the pixels straight from the rendering context. `WebView::take_screenshot`
         // would wait until the page is fully settled (images, fonts, no pending reflow),
         // which delays or even prevents display of complex pages.
-        let size = self.rendering_context.size();
+        let size = self.shared.rendering_context.size();
         let rect =
             DeviceIntRect::from_size(DeviceIntSize::new(size.width as i32, size.height as i32));
-        if let Some(image) = self.rendering_context.read_to_image(rect) {
+        if let Some(image) = self.shared.rendering_context.read_to_image(rect) {
             self.frame = Some(Frame {
                 width: image.width(),
                 height: image.height(),

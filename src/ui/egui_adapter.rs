@@ -7,8 +7,9 @@ use eframe::egui;
 
 use super::egui_input::{InputTranslator, to_cursor_icon};
 use super::egui_select::{SelectOutcome, SelectPopup};
+use super::egui_tabs::{self, TabAction};
 use super::{BrowserUi, UiError, normalize_address};
-use crate::engine::WebEngine;
+use crate::engine::{TabId, WebEngine};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -48,11 +49,16 @@ struct BrowserApp {
     /// The address bar just got the focus and its content is still to be selected.
     select_address: bool,
     select_popup: Option<SelectPopup>,
+    /// Tab the state above belongs to.
+    tab: TabId,
+    focus_address: bool,
 }
 
 impl BrowserApp {
     fn new(engine: Box<dyn WebEngine>) -> Self {
         Self {
+            tab: engine.active_tab(),
+            focus_address: false,
             engine,
             address: String::new(),
             error: None,
@@ -88,6 +94,9 @@ impl BrowserApp {
                 [ui.available_width(), 24.0],
                 egui::TextEdit::singleline(&mut self.address).hint_text("Enter an address"),
             );
+            if std::mem::take(&mut self.focus_address) {
+                response.request_focus();
+            }
             self.select_address_on_focus(ui, &response);
             if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 let url = normalize_address(&self.address);
@@ -96,7 +105,7 @@ impl BrowserApp {
             } else if !response.has_focus()
                 && let Some(url) = state.url
             {
-                self.address = url;
+                self.address = displayed_address(url);
             }
         });
         if let Some(error) = &self.error {
@@ -126,8 +135,43 @@ impl BrowserApp {
         }
     }
 
+    fn tab_strip(&mut self, ui: &mut egui::Ui) {
+        let tabs = self.engine.tabs();
+        let active = self.engine.active_tab();
+        let shortcut = egui_tabs::shortcut(ui.ctx(), &tabs, active);
+        let clicked = egui::Panel::top("tabs")
+            .exact_size(egui_tabs::HEIGHT)
+            .show(ui, |ui| {
+                egui_tabs::show(ui, &tabs, active, active != self.tab)
+            })
+            .inner;
+        match shortcut.or(clicked) {
+            Some(TabAction::Open) => {
+                self.engine.open_tab();
+                self.focus_address = true;
+            }
+            Some(TabAction::Select(id)) => self.engine.select_tab(id),
+            Some(TabAction::Close(id)) => self.engine.close_tab(id),
+            None => {}
+        }
+        // Checked every frame rather than after an action, as pages can also open and close tabs.
+        let active = self.engine.active_tab();
+        if active != self.tab {
+            self.tab = active;
+            let url = self.engine.state().url.unwrap_or_default();
+            self.address = displayed_address(url);
+            self.error = None;
+            self.select_popup = None;
+            self.texture = None;
+            self.focus_page = !self.focus_address;
+            // The active tab changed after the strip was drawn.
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn show(&mut self, ui: &mut egui::Ui) {
         self.engine.poll();
+        self.tab_strip(ui);
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -254,6 +298,15 @@ impl BrowserApp {
     }
 }
 
+/// A blank tab shows an empty address bar, ready to be filled.
+fn displayed_address(url: String) -> String {
+    if url == "about:blank" {
+        String::new()
+    } else {
+        url
+    }
+}
+
 fn is_release(event: &egui::Event) -> bool {
     matches!(
         event,
@@ -278,7 +331,7 @@ mod tests {
     use super::*;
     use crate::engine::{
         Cursor, EngineError, Frame, InputEvent, Key, PageState, SelectItem, SelectMenu,
-        SelectOption,
+        SelectOption, Tab,
     };
 
     #[derive(Default)]
@@ -287,6 +340,9 @@ mod tests {
         focused: bool,
         /// Whether the page was ever told it lost the focus since this was last reset.
         lost_focus: bool,
+        /// Extra tabs, besides tab 0.
+        tabs: Vec<u64>,
+        active: u64,
         input: Vec<InputEvent>,
         select_menu: Option<Rc<SelectMenu>>,
         closed_with: Option<Option<Vec<usize>>>,
@@ -307,9 +363,41 @@ mod tests {
         }
     }
 
+    /// Vertical position of the toolbar widgets.
+    const TOOLBAR: f32 = egui_tabs::HEIGHT + 14.0;
+
     struct FakeEngine(Rc<RefCell<Log>>);
 
     impl WebEngine for FakeEngine {
+        fn tabs(&self) -> Vec<Tab> {
+            let tab = |id| Tab {
+                id: TabId(id),
+                url: None,
+                title: Some(format!("tab {id}")),
+            };
+            let log = self.0.borrow();
+            std::iter::once(0)
+                .chain(log.tabs.iter().copied())
+                .map(tab)
+                .collect()
+        }
+        fn active_tab(&self) -> TabId {
+            TabId(self.0.borrow().active)
+        }
+        fn open_tab(&mut self) {
+            let mut log = self.0.borrow_mut();
+            let id = log.tabs.len() as u64 + 1;
+            log.tabs.push(id);
+            log.active = id;
+        }
+        fn select_tab(&mut self, id: TabId) {
+            self.0.borrow_mut().active = id.0;
+        }
+        fn close_tab(&mut self, id: TabId) {
+            let mut log = self.0.borrow_mut();
+            log.tabs.retain(|tab| *tab != id.0);
+            log.active = 0;
+        }
         fn load_url(&mut self, url: &str) -> Result<(), EngineError> {
             self.0.borrow_mut().loaded.push(url.to_owned());
             Ok(())
@@ -395,13 +483,17 @@ mod tests {
         }
 
         fn press(&mut self, key: egui::Key) {
+            self.press_with(key, egui::Modifiers::NONE);
+        }
+
+        fn press_with(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
             for pressed in [true, false] {
                 self.frame(vec![egui::Event::Key {
                     key,
                     physical_key: None,
                     pressed,
                     repeat: false,
-                    modifiers: egui::Modifiers::NONE,
+                    modifiers,
                 }]);
             }
         }
@@ -495,6 +587,54 @@ mod tests {
     }
 
     #[test]
+    fn tabs_are_driven_with_the_keyboard() {
+        let mut harness = Harness::new();
+        harness.click(700.0, 500.0);
+        harness.log.borrow_mut().input.clear();
+
+        harness.press_with(egui::Key::T, egui::Modifiers::COMMAND);
+        assert_eq!(harness.log.borrow().active, 1);
+        // The address bar of the new tab is ready to be typed in.
+        harness.frame(vec![egui::Event::Text("example.com".to_owned())]);
+        assert_eq!(harness.app.address, "example.com");
+
+        // What was typed stays with its tab, and the page gets the focus back.
+        harness.press_with(egui::Key::Tab, egui::Modifiers::CTRL);
+        harness.frame(vec![]);
+        assert_eq!(harness.log.borrow().active, 0);
+        assert_eq!(harness.app.address, "");
+        assert!(harness.log.borrow().focused);
+
+        let back = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+        harness.press_with(egui::Key::Tab, back);
+        assert_eq!(harness.log.borrow().active, 1);
+        harness.press_with(egui::Key::W, egui::Modifiers::COMMAND);
+        assert!(harness.log.borrow().tabs.is_empty());
+
+        // The page never sees the shortcuts themselves.
+        let pressed = harness.log.borrow_mut().take_pressed_keys();
+        assert!(
+            pressed
+                .iter()
+                .all(|key| matches!(key, Key::Control | Key::Shift | Key::Meta)),
+            "{pressed:?}"
+        );
+    }
+
+    #[test]
+    fn tabs_are_driven_with_the_mouse() {
+        let mut harness = Harness::new();
+        harness.press_with(egui::Key::T, egui::Modifiers::COMMAND);
+        harness.click(50.0, egui_tabs::HEIGHT / 2.0);
+        assert_eq!(harness.log.borrow().active, 0);
+
+        // A page can switch tabs by itself: the interface follows.
+        harness.log.borrow_mut().active = 1;
+        harness.frame(vec![]);
+        assert_eq!(harness.app.tab, TabId(1));
+    }
+
+    #[test]
     fn toolbar_icons_exist_in_the_bundled_fonts() {
         let harness = Harness::new();
         for icon in [BACK_ICON, FORWARD_ICON, RELOAD_ICON] {
@@ -510,7 +650,7 @@ mod tests {
     fn focusing_the_address_bar_selects_its_content_once() {
         let mut harness = Harness::new();
         harness.app.address = "https://old.example".to_owned();
-        harness.click(700.0, 14.0);
+        harness.click(700.0, TOOLBAR);
         harness.frame(vec![egui::Event::Text("new".to_owned())]);
         assert_eq!(harness.app.address, "new");
 
@@ -519,7 +659,7 @@ mod tests {
             harness.frame(vec![]);
         }
         // Clicking again only moves the cursor.
-        harness.click(700.0, 14.0);
+        harness.click(700.0, TOOLBAR);
         harness.frame(vec![egui::Event::Text(".org".to_owned())]);
         assert_eq!(harness.app.address, "new.org");
     }
@@ -532,14 +672,14 @@ mod tests {
             harness.frame(vec![])
         };
         assert_eq!(hover(400.0, 300.0), egui::CursorIcon::PointingHand);
-        assert_eq!(hover(400.0, 14.0), egui::CursorIcon::Text);
-        assert_eq!(hover(18.0, 14.0), egui::CursorIcon::Default);
+        assert_eq!(hover(400.0, TOOLBAR), egui::CursorIcon::Text);
+        assert_eq!(hover(18.0, TOOLBAR), egui::CursorIcon::Default);
     }
 
     #[test]
     fn validating_an_address_moves_the_focus_to_the_page() {
         let mut harness = Harness::new();
-        harness.click(400.0, 14.0);
+        harness.click(400.0, TOOLBAR);
         harness.frame(vec![egui::Event::Text("example.com".to_owned())]);
         harness.press(egui::Key::Enter);
 
@@ -570,7 +710,7 @@ mod tests {
             [Key::Tab, Key::ArrowUp, Key::Escape, Key::Enter]
         );
 
-        harness.click(400.0, 14.0);
+        harness.click(400.0, TOOLBAR);
         harness.frame(vec![egui::Event::Text("a".to_owned())]);
         assert!(!harness.log.borrow().focused);
         assert_eq!(harness.log.borrow_mut().take_pressed_keys(), []);

@@ -27,6 +27,17 @@ pub struct PageState {
     pub can_go_forward: bool,
 }
 
+/// Identifies a tab for as long as the engine runs. Ids are never reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TabId(pub u64);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tab {
+    pub id: TabId,
+    pub url: Option<String>,
+    pub title: Option<String>,
+}
+
 /// A rendered image of the page, in RGBA8 format (4 bytes per pixel, row-major).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
@@ -56,8 +67,21 @@ impl std::error::Error for EngineError {}
 
 /// A web engine able to load pages and render them to images.
 ///
+/// Pages live in tabs. There is always at least one, and every method that does not take a
+/// [`TabId`] applies to the active tab. The engine may add, remove or switch tabs by itself during
+/// [`WebEngine::poll`], for example when the user clicks a link that opens a new tab.
+///
 /// All methods must be called from the thread that created the engine.
 pub trait WebEngine {
+    /// Tabs in display order.
+    fn tabs(&self) -> Vec<Tab>;
+    fn active_tab(&self) -> TabId;
+    /// Opens a blank tab and makes it active.
+    fn open_tab(&mut self);
+    /// Does nothing if the tab does not exist anymore.
+    fn select_tab(&mut self, id: TabId);
+    /// Closes a tab. Closing the last one replaces it with a blank tab.
+    fn close_tab(&mut self, id: TabId);
     /// Starts loading `url`. Only `http` and `https` URLs are accepted.
     fn load_url(&mut self, url: &str) -> Result<(), EngineError>;
     fn reload(&mut self);

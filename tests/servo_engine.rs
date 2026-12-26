@@ -21,6 +21,7 @@ const INPUT_PAGE: &str = r#"<!DOCTYPE html><html><head><title>input</title></hea
 <input id="field" style="position:absolute;left:0;top:0;width:200px;height:40px">
 <a href="file:///etc/passwd" style="position:absolute;left:0;top:50px;width:200px;height:40px">file</a>
 <a href="/" style="position:absolute;left:0;top:100px;width:200px;height:40px">home</a>
+<a target="_blank" onclick="window.open('/')" href="/" style="position:absolute;left:0;top:200px;width:200px;height:40px">tab</a>
 <select id="list" style="position:absolute;left:0;top:150px;width:200px;height:40px">
 <option>first</option><optgroup label="group"><option disabled>second</option><option>third</option></optgroup>
 </select>
@@ -130,6 +131,63 @@ fn check_cursor(engine: &mut ServoEngine, x: f32, y: f32, cursor: Cursor) {
     wait_until(engine, &format!("{cursor:?} cursor"), |e| {
         e.cursor() == cursor
     });
+}
+
+/// Center pixel of the next frame.
+fn center_pixel(engine: &mut dyn WebEngine) -> Option<[u8; 4]> {
+    engine.request_frame();
+    let frame = engine.take_frame()?;
+    let center = ((frame.height / 2 * frame.width + frame.width / 2) * 4) as usize;
+    frame.rgba[center..center + 4].try_into().ok()
+}
+
+/// Expects `INPUT_PAGE` in the only tab. Ends with a single blank tab.
+fn check_tabs(engine: &mut ServoEngine, root: &str) {
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    let first = engine.active_tab();
+    let title = engine.state().title;
+
+    // Loading right after opening must work, even if the blank page is not ready.
+    engine.open_tab();
+    engine.load_url(root).expect("load_url");
+    let second = engine.active_tab();
+    assert_ne!(first, second);
+    wait_for_title(engine, TITLE);
+    wait_until(engine, "the red tab", |e| center_pixel(e) == Some(RED));
+
+    // Each tab keeps its own page, and only the active one is displayed.
+    engine.select_tab(first);
+    assert_eq!(engine.state().title, title);
+    wait_until(engine, "the first tab", |e| {
+        center_pixel(e).is_some_and(|pixel| pixel != RED)
+    });
+    engine.select_tab(second);
+    wait_until(engine, "the red tab again", |e| {
+        center_pixel(e) == Some(RED)
+    });
+    engine.close_tab(second);
+    assert_eq!(engine.active_tab(), first);
+    assert_eq!(engine.tabs().len(), 1);
+
+    // This link asks for two tabs in a single click: the second one is refused.
+    wait_until(engine, "the first tab", |e| center_pixel(e).is_some());
+    click(engine, 20.0, 440.0);
+    wait_until(engine, "the tab of the link", |e| e.tabs().len() > 1);
+    wait_for_title(engine, TITLE);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(500) {
+        engine.poll();
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(engine.tabs().len(), 2);
+    assert_ne!(engine.active_tab(), first);
+
+    // Closing the last tab leaves a blank one.
+    engine.close_tab(first);
+    let last = engine.active_tab();
+    engine.close_tab(last);
+    assert_eq!(engine.tabs().len(), 1);
+    assert_ne!(engine.active_tab(), last);
 }
 
 /// Opens the list of `INPUT_PAGE`, dismisses it, then opens it again to choose an option.
@@ -284,4 +342,8 @@ fn loads_and_renders_a_local_page() {
     });
 
     check_input(&mut engine, &url);
+
+    engine.load_url(&format!("{url}input")).expect("load_url");
+    wait_for_title(&mut engine, "input");
+    check_tabs(&mut engine, &url);
 }
