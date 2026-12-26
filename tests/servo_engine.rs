@@ -1,6 +1,6 @@
 //! Integration test of the Servo adapter, against a page served from localhost.
 //!
-//! Servo can only be started once per process, so everything lives in a single test.
+//! Servo can only be started once per process, so everything lives in a single program.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use brisane::engine::{
     ContextAction, ContextMenu, ContextMenuItem, Cursor, DialogAnswer, DialogKind, EngineError,
-    Frame, InputEvent, Key, Modifiers, MouseButton, Point, SelectItem, ServoEngine, WebEngine,
+    Frame, InputEvent, Key, Modifiers, MouseButton, Point, SelectItem, ServoEngine, ServoOptions,
+    WebEngine, run_content_process_if_asked,
 };
 
 const TITLE: &str = "Brisane test page";
@@ -439,10 +440,15 @@ fn check_input(engine: &mut ServoEngine, root: &str) {
     assert!(state.can_go_back);
 }
 
-#[test]
-fn loads_and_renders_a_local_page() {
+fn main() {
+    run_content_process_if_asked();
+
     let url = serve_page();
-    let mut engine = ServoEngine::new().expect("engine should start");
+    let mut engine = ServoEngine::with_options(&ServoOptions {
+        isolated: true,
+        ..ServoOptions::default()
+    })
+    .expect("engine should start");
 
     // Disallowed schemes never reach the engine.
     assert!(matches!(
@@ -493,4 +499,5 @@ fn loads_and_renders_a_local_page() {
     // Used to overflow a stack, which kills the whole process.
     engine.load_url(&format!("{url}deep")).expect("load_url");
     wait_for_title(&mut engine, "deep");
+    println!("loads_and_renders_a_local_page: ok");
 }

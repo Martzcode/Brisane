@@ -18,7 +18,7 @@ pub use cursor::Cursor;
 pub use dialog::{Dialog, DialogAnswer, DialogKind};
 pub use input::{InputEvent, Key, Modifiers, MouseButton, Point};
 pub use select::{SelectItem, SelectMenu, SelectOption};
-pub use servo_adapter::{ServoEngine, run_content_process_if_asked};
+pub use servo_adapter::{ServoEngine, ServoOptions, run_content_process_if_asked};
 
 use std::fmt;
 use std::rc::Rc;
@@ -47,6 +47,8 @@ pub struct PageState {
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub security: Security,
+    /// The page is gone because of an error. Reloading starts it again.
+    pub crashed: bool,
 }
 
 /// Identifies a tab for as long as the engine runs. Ids are never reused.

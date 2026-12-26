@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use brisane::engine::{ServoEngine, WebEngine, run_content_process_if_asked};
+use brisane::engine::{ServoEngine, ServoOptions, WebEngine, run_content_process_if_asked};
 
 fn run_for(engine: &mut ServoEngine, duration: Duration) {
     let start = Instant::now();
@@ -19,8 +19,12 @@ fn run_for(engine: &mut ServoEngine, duration: Duration) {
 
 fn main() {
     run_content_process_if_asked();
+    let options = ServoOptions {
+        cache: None,
+        isolated: std::env::var_os("BRISANE_ISOLATION").is_some(),
+    };
     let start = Instant::now();
-    let mut engine = ServoEngine::new().expect("engine should start");
+    let mut engine = ServoEngine::with_options(&options).expect("engine should start");
     engine.resize(1280, 800);
     println!("start: {} ms", start.elapsed().as_millis());
     for (index, url) in std::env::args().skip(1).enumerate() {

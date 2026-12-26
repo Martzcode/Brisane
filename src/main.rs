@@ -1,4 +1,4 @@
-use brisane::engine::{ServoEngine, WebEngine};
+use brisane::engine::{ServoEngine, ServoOptions, WebEngine};
 use brisane::launch::Options;
 use brisane::ui::{BrowserUi, EguiUi, normalize_address};
 
@@ -12,17 +12,18 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let options = Options::parse(std::env::args().skip(1))
-        .map_err(|error| format!("{error}\nusage: brisane [--private] [URL]"))?;
+        .map_err(|error| format!("{error}\nusage: brisane [--private] [--single-process] [URL]"))?;
     let cache = brisane::storage::cache_dir().filter(|_| !options.private);
-    let mut engine = match cache {
-        Some(directory) => ServoEngine::with_cache(&directory)?,
-        None => ServoEngine::new()?,
-    };
+    let mut engine = ServoEngine::with_options(&ServoOptions {
+        cache,
+        isolated: !options.single_process,
+    })?;
     if let Some(url) = &options.url {
         engine.load_url(&normalize_address(url))?;
     }
     let ui = EguiUi {
         private: options.private,
+        single_process: options.single_process,
     };
     Box::new(ui).run(Box::new(engine))?;
     Ok(())

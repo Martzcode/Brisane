@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
-use std::path::Path;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -13,11 +13,12 @@ use dpi::PhysicalSize;
 use servo::{
     Code, ContextMenuAction, ContextMenuElementInformationFlags, CreateNewWebViewRequest,
     DeviceIntRect, DeviceIntSize, DevicePoint, EmbedderControl, EmbedderControlId, JSValue,
-    KeyState, KeyboardEvent, LoadStatus, Location, MouseButtonAction, MouseButtonEvent,
-    MouseLeftViewportEvent, MouseMoveEvent, NamedKey, NavigationRequest, Preferences,
-    RenderingContext, SelectElement, SelectElementOption, SelectElementOptionOrOptgroup, Servo,
-    ServoBuilder, SimpleDialog, SoftwareRenderingContext, WebResourceLoad, WebView, WebViewBuilder,
-    WebViewDelegate, WebViewId, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
+    JavaScriptEvaluationError, KeyState, KeyboardEvent, LoadStatus, Location, MouseButtonAction,
+    MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NamedKey, NavigationRequest,
+    Preferences, RenderingContext, SelectElement, SelectElementOption,
+    SelectElementOptionOrOptgroup, Servo, ServoBuilder, SimpleDialog, SoftwareRenderingContext,
+    WebResourceLoad, WebView, WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint, WheelDelta,
+    WheelEvent, WheelMode,
 };
 use url::{Host, Url};
 
@@ -97,10 +98,24 @@ struct ServoTab {
     /// Servo loses a load requested before the initial blank page is ready.
     ready: bool,
     pending_load: Option<Url>,
+    health: Rc<Health>,
+    /// Address of the page that was here before it crashed.
+    crashed: Option<Url>,
+}
+
+/// Whether the process of a page still answers.
+#[derive(Default)]
+struct Health {
+    /// When the last question was asked, until it is answered.
+    asked: Cell<Option<Instant>>,
+    failures: Cell<u32>,
 }
 
 /// How often to check that the processes of the pages are alive.
 const CRASH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const CRASH_ANSWER_DELAY: Duration = Duration::from_secs(4);
+/// A page that is just being created fails too, but not for long.
+const CRASH_FAILURES: u32 = 2;
 /// How long the menu waits for the selected text, in case the page is busy.
 const SELECTION_DELAY: Duration = Duration::from_millis(300);
 /// Passwords must not end up in a menu, nor in a search engine.
@@ -151,8 +166,16 @@ struct OpenSelect {
 }
 
 impl ServoTab {
+    fn load(&mut self, url: Url) {
+        if self.ready {
+            self.webview.load(url);
+        } else {
+            self.pending_load = Some(url);
+        }
+    }
+
     fn displayed_url(&self) -> Option<String> {
-        let url = self.webview.url()?;
+        let url = self.crashed.clone().or_else(|| self.webview.url())?;
         let source = self.delegate.source.borrow();
         Some(match &*source {
             Some(source) if source.url == url => format!("view-source:{url}"),
@@ -189,7 +212,6 @@ struct Delegate {
     select: RefCell<Option<OpenSelect>>,
     select_closed_early: Cell<bool>,
     menu: Rc<RefCell<Option<OpenMenu>>>,
-    /// The process of the page is gone.
     crashed: Cell<bool>,
     /// Set when the tab shows the source of a page.
     source: RefCell<Option<PageSource>>,
@@ -397,6 +419,28 @@ fn security_of(url: &Url, bad_certificates: &HashSet<String>) -> Security {
         "http" if is_loopback => Security::Local,
         _ => Security::NotEncrypted,
     }
+}
+
+/// Servo does not report that a process ended, but fails to send it anything.
+fn check_health(tab: &ServoTab) {
+    // A page that is busy can take its time. One that ended after getting the question will never
+    // answer, so ask again after a while.
+    let asked = tab.health.asked.get();
+    if asked.is_some_and(|asked| asked.elapsed() < CRASH_ANSWER_DELAY) {
+        return;
+    }
+    tab.health.asked.set(Some(Instant::now()));
+    let health = tab.health.clone();
+    tab.webview.evaluate_javascript("0", move |result| {
+        health.asked.set(None);
+        let is_gone = matches!(result, Err(JavaScriptEvaluationError::InternalError));
+        let failures = if is_gone {
+            health.failures.get() + 1
+        } else {
+            0
+        };
+        health.failures.set(failures);
+    });
 }
 
 /// Servo runs this same program again for each isolated site, with these arguments. Has to be
@@ -680,6 +724,16 @@ fn to_servo_event(event: InputEvent) -> servo::InputEvent {
 }
 
 /// [`WebEngine`] backed by Servo, rendering offscreen with the software renderer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServoOptions {
+    /// Keeps downloaded files in this directory, so that sites load faster the next time Brisane is
+    /// started. Works without it if it cannot be used, for example by a second instance.
+    pub cache: Option<PathBuf>,
+    /// Runs each site in its own process, so that a crash only takes down its pages. The program
+    /// has to call [`run_content_process_if_asked`] first thing.
+    pub isolated: bool,
+}
+
 pub struct ServoEngine {
     servo: Servo,
     /// Each site runs in its own process.
@@ -715,21 +769,15 @@ impl ServoEngine {
     /// Servo cannot load anything else in the place of a page that crashed: start over with a blank
     /// one in the same tab.
     fn replace_crashed_tabs(&mut self) {
-        // Servo only notices that a process is gone when it has something to tell it.
         if self.isolated && self.last_check.elapsed() > CRASH_CHECK_INTERVAL {
             self.last_check = Instant::now();
-            for tab in &self.tabs {
-                // Does nothing while the page loads: a process that ends before that goes unnoticed
-                // until the user does something with the tab.
-                tab.webview.evaluate_javascript("0", |_| {});
-            }
+            self.tabs.iter().for_each(check_health);
         }
         for index in 0..self.tabs.len() {
             let tab = &self.tabs[index];
-            if !tab.delegate.crashed.get() {
+            if !tab.delegate.crashed.get() && tab.health.failures.get() < CRASH_FAILURES {
                 continue;
             }
-            let url = tab.webview.url().map(|url| url.to_string());
             let delegate = Rc::new(Delegate::new(self.shared.clone()));
             let context = self.shared.rendering_context.clone();
             let webview = WebViewBuilder::new(&self.servo, context)
@@ -738,17 +786,18 @@ impl ServoEngine {
                 .build();
             if index == self.active {
                 webview.show();
+                self.frame = None;
             } else {
                 webview.hide();
                 webview.set_focused(false);
             }
             let tab = &mut self.tabs[index];
+            tab.crashed = tab.webview.url();
             tab.webview = webview;
             tab.delegate = delegate;
+            tab.health = Rc::default();
             tab.ready = false;
             tab.pending_load = None;
-            let site = url.unwrap_or_default();
-            self.request(EngineRequest::Report(format!("This page crashed: {site}")));
         }
     }
 
@@ -907,6 +956,8 @@ impl ServoEngine {
             delegate,
             ready,
             pending_load: None,
+            health: Rc::default(),
+            crashed: None,
         };
         let index = self.active + 1;
         self.tabs.insert(index, tab);
@@ -991,22 +1042,22 @@ impl ServoEngine {
         }
     }
 
-    /// Keeps nothing on disk.
+    /// Keeps nothing on disk, and runs everything in this process.
     pub fn new() -> Result<Self, EngineError> {
-        Self::start(None)
+        Self::with_options(&ServoOptions::default())
     }
 
-    /// Keeps downloaded files in `directory`, so that sites load faster the next time Brisane is
-    /// started. Works without it if it cannot be used, for example by a second instance.
-    pub fn with_cache(directory: &Path) -> Result<Self, EngineError> {
-        let cache = HttpCacheFiles::open(directory).unwrap_or_else(|error| {
-            eprintln!("brisane: cannot use the disk cache: {error}");
-            None
+    pub fn with_options(options: &ServoOptions) -> Result<Self, EngineError> {
+        let cache = options.cache.as_deref().and_then(|directory| {
+            HttpCacheFiles::open(directory).unwrap_or_else(|error| {
+                eprintln!("brisane: cannot use the disk cache: {error}");
+                None
+            })
         });
-        Self::start(cache)
+        Self::start(cache, options.isolated)
     }
 
-    fn start(http_cache: Option<HttpCacheFiles>) -> Result<Self, EngineError> {
+    fn start(http_cache: Option<HttpCacheFiles>, isolated: bool) -> Result<Self, EngineError> {
         // Installing the provider fails if one is already installed, which is fine.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
@@ -1032,10 +1083,9 @@ impl ServoEngine {
             preferences.network_http_disk_cache = path.to_owned();
             preferences.network_http_disk_cache_size = HTTP_CACHE_SIZE;
         }
-        // Trial switch, to compare both modes with the same program.
-        let isolated = std::env::var_os("BRISANE_ISOLATION").is_some();
         let options = servo::Opts {
             multiprocess: isolated,
+            // Servo would otherwise end the program when a page crashes.
             hard_fail: false,
             ..servo::Opts::default()
         };
@@ -1080,6 +1130,8 @@ impl ServoEngine {
                 delegate,
                 ready: true,
                 pending_load: None,
+                health: Rc::default(),
+                crashed: None,
             }],
             active: 0,
             next_id: 0,
@@ -1150,15 +1202,17 @@ impl WebEngine for ServoEngine {
         self.leave_dialog();
         self.active().delegate.source.take();
         let tab = &mut self.tabs[self.active];
-        if tab.ready {
-            tab.webview.load(url);
-        } else {
-            tab.pending_load = Some(url);
-        }
+        tab.crashed = None;
+        tab.load(url);
         Ok(())
     }
 
     fn reload(&mut self) {
+        let tab = &mut self.tabs[self.active];
+        if let Some(url) = tab.crashed.take() {
+            tab.load(url);
+            return;
+        }
         // The page being left must stay silent if it was waiting for an answer.
         if self.dialog().is_some() {
             self.leave_dialog();
@@ -1259,6 +1313,7 @@ impl WebEngine for ServoEngine {
             loading: self.active().is_loading(),
             can_go_back: self.active().webview.can_go_back(),
             can_go_forward: self.active().webview.can_go_forward(),
+            crashed: self.active().crashed.is_some(),
             security: self
                 .active()
                 .webview

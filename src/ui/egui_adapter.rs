@@ -39,6 +39,8 @@ fn icon_button(icon: &str) -> egui::Button<'_> {
 pub struct EguiUi {
     /// Tells the window apart from the others. The engine is the one keeping it private.
     pub private: bool,
+    /// Passed on to the windows opened from this one.
+    pub single_process: bool,
 }
 
 impl BrowserUi for EguiUi {
@@ -56,6 +58,7 @@ impl BrowserUi for EguiUi {
                 engine.set_waker(Arc::new(move || ctx.request_repaint()));
                 let mut app = BrowserApp::new(engine);
                 app.private = self.private;
+                app.single_process = self.single_process;
                 Ok(Box::new(app))
             }),
         )
@@ -80,6 +83,7 @@ struct BrowserApp {
     tab: TabId,
     focus_address: bool,
     private: bool,
+    single_process: bool,
     downloads: Option<PathBuf>,
     open_window: fn(&launch::Options) -> io::Result<()>,
     /// Message about something that was just done, and when it appeared.
@@ -92,6 +96,7 @@ impl BrowserApp {
             tab: engine.active_tab(),
             focus_address: false,
             private: false,
+            single_process: false,
             downloads: storage::downloads_dir(),
             open_window: launch::open_window,
             notice: None,
@@ -179,8 +184,13 @@ impl BrowserApp {
         }
     }
 
-    fn launch(&mut self, options: &launch::Options) {
-        if let Err(error) = (self.open_window)(options) {
+    fn launch(&mut self, private: bool, url: Option<String>) {
+        let options = launch::Options {
+            private,
+            single_process: self.single_process,
+            url,
+        };
+        if let Err(error) = (self.open_window)(&options) {
             self.notify(format!("Could not open a window: {error}"));
         }
     }
@@ -192,10 +202,7 @@ impl BrowserApp {
     fn handle_requests(&mut self, ctx: &egui::Context) {
         while let Some(request) = self.engine.take_request() {
             match request {
-                EngineRequest::OpenWindow { url, private } => self.launch(&launch::Options {
-                    private,
-                    url: Some(url),
-                }),
+                EngineRequest::OpenWindow { url, private } => self.launch(private, Some(url)),
                 EngineRequest::Save { name, content } => {
                     let result = match &self.downloads {
                         Some(directory) => downloads::save(directory, &name, &content),
@@ -262,7 +269,7 @@ impl BrowserApp {
         let shift = Modifiers::COMMAND | Modifiers::SHIFT;
         for (modifiers, private) in [(shift, true), (Modifiers::COMMAND, false)] {
             if pressed(modifiers, Key::N) {
-                self.launch(&launch::Options { private, url: None });
+                self.launch(private, None);
             }
         }
         for (modifiers, key, action) in [
@@ -378,6 +385,10 @@ impl BrowserApp {
             ui.painter_at(rect)
                 .image(texture.id(), area, uv, egui::Color32::WHITE);
         }
+        if self.engine.state().crashed {
+            self.texture = None;
+            self.show_crash(ui, rect);
+        }
         self.show_select_popup(ui.ctx(), rect, scale);
         self.show_context_menu(ui.ctx(), rect, scale);
         self.show_dialog(ui.ctx(), rect);
@@ -399,6 +410,22 @@ impl BrowserApp {
             self.dialog = None;
             self.focus_page = true;
         }
+    }
+
+    /// Takes the place of a page that crashed.
+    fn show_crash(&mut self, ui: &mut egui::Ui, page: egui::Rect) {
+        let content = page.shrink2(egui::vec2(24.0, page.height() / 4.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
+            ui.vertical_centered(|ui| {
+                ui.heading("This page crashed");
+                ui.add_space(8.0);
+                ui.label("Your other tabs are not affected.");
+                ui.add_space(16.0);
+                if ui.button("Reload").clicked() {
+                    self.engine.reload();
+                }
+            });
+        });
     }
 
     fn show_context_menu(&mut self, ctx: &egui::Context, page: egui::Rect, scale: f32) {
@@ -565,6 +592,7 @@ mod tests {
         focused: bool,
         /// Whether the page was ever told it lost the focus since this was last reset.
         lost_focus: bool,
+        crashed: bool,
         security: Security,
         /// Extra tabs, besides tab 0.
         tabs: Vec<u64>,
@@ -662,6 +690,7 @@ mod tests {
         fn state(&self) -> PageState {
             PageState {
                 security: self.0.borrow().security,
+                crashed: self.0.borrow().crashed,
                 ..PageState::default()
             }
         }
@@ -1203,6 +1232,17 @@ mod tests {
             });
         harness.frame(vec![]);
         assert!(harness.text().contains("refused"));
+    }
+
+    #[test]
+    fn a_crashed_page_can_be_reloaded() {
+        let mut harness = Harness::new();
+        assert!(!harness.text().contains("crashed"));
+        harness.log.borrow_mut().crashed = true;
+        assert!(harness.text().contains("This page crashed"));
+        let button = harness.position_of("Reload");
+        harness.click(button.x, button.y);
+        assert_eq!(harness.log.borrow().navigation, ["reload"]);
     }
 
     #[test]

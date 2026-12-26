@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use brisane::engine::{
     ContextAction, ContextMenu, EngineRequest, InputEvent, MouseButton, Point, ServoEngine,
-    WebEngine,
+    ServoOptions, WebEngine, run_content_process_if_asked,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -96,10 +96,15 @@ fn request(engine: &mut ServoEngine) -> EngineRequest {
     wait(engine, "request", |engine| engine.take_request())
 }
 
-#[test]
-fn menu_actions_work() {
+fn main() {
+    run_content_process_if_asked();
+
     let url = serve();
-    let mut engine = ServoEngine::new().expect("engine should start");
+    let mut engine = ServoEngine::with_options(&ServoOptions {
+        isolated: true,
+        ..ServoOptions::default()
+    })
+    .expect("engine should start");
     engine.resize(600, 400);
     engine.set_focused(true);
     engine.load_url(&url).expect("load_url");
@@ -175,4 +180,5 @@ fn menu_actions_work() {
     assert_ne!(title.as_deref(), Some("ran /"));
     engine.close_tab(engine.active_tab());
     assert_eq!(engine.state().title.as_deref(), Some("ran /"));
+    println!("menu_actions_work: ok");
 }
