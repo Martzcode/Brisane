@@ -5,6 +5,7 @@
 //! be replaced by writing a new adapter.
 
 mod cursor;
+mod http_cache;
 mod input;
 mod select;
 mod servo_adapter;
@@ -16,6 +17,8 @@ pub use servo_adapter::ServoEngine;
 
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
 
 /// How far the connection to the current page can be trusted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -50,7 +53,11 @@ pub struct Tab {
     pub id: TabId,
     pub url: Option<String>,
     pub title: Option<String>,
+    pub loading: bool,
 }
+
+/// Called by the engine, from any thread, when it has something to process.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 /// A rendered image of the page, in RGBA8 format (4 bytes per pixel, row-major).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,8 +117,13 @@ pub trait WebEngine {
     fn set_focused(&mut self, focused: bool);
     /// Forwards a user input to the page.
     fn send_input(&mut self, event: InputEvent);
-    /// Lets the engine process pending events. Must be called regularly.
+    /// Lets the engine process pending events. Must be called whenever the waker is.
     fn poll(&mut self);
+    /// Same as [`WebEngine::poll`], but keeps processing events as they arrive until `deadline` or
+    /// until there is something new to display. Loading a page takes many round trips with the
+    /// engine: answering right away rather than once per frame makes it noticeably faster.
+    fn poll_until(&mut self, deadline: Instant);
+    fn set_waker(&mut self, waker: Waker);
     fn state(&self) -> PageState;
     /// The cursor the page wants while the pointer is over it.
     fn cursor(&self) -> Cursor;

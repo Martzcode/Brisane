@@ -1,7 +1,8 @@
 //! egui implementation of [`BrowserUi`]. Only this module and its `egui_*` siblings use
 //! egui types.
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -11,7 +12,11 @@ use super::egui_tabs::{self, TabAction};
 use super::{BrowserUi, UiError, normalize_address};
 use crate::engine::{Security, TabId, WebEngine};
 
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// The engine asks for a repaint when it needs one. This is only a safety net.
+const IDLE_INTERVAL: Duration = Duration::from_millis(250);
+/// Time given to the engine in each frame while a page loads. Leaves enough of the usual 16 ms to
+/// draw the interface.
+const LOADING_BUDGET: Duration = Duration::from_millis(8);
 
 const BACK_ICON: &str = "←";
 const FORWARD_ICON: &str = "→";
@@ -32,7 +37,12 @@ impl BrowserUi for EguiUi {
         eframe::run_native(
             "Brisane",
             eframe::NativeOptions::default(),
-            Box::new(move |_cc| Ok(Box::new(BrowserApp::new(engine)))),
+            Box::new(move |cc| {
+                let ctx = cc.egui_ctx.clone();
+                let mut engine = engine;
+                engine.set_waker(Arc::new(move || ctx.request_repaint()));
+                Ok(Box::new(BrowserApp::new(engine)))
+            }),
         )
         .map_err(|e| UiError(e.to_string()))
     }
@@ -172,13 +182,17 @@ impl BrowserApp {
     }
 
     fn show(&mut self, ui: &mut egui::Ui) {
-        self.engine.poll();
+        if self.engine.state().loading {
+            self.engine.poll_until(Instant::now() + LOADING_BUDGET);
+        } else {
+            self.engine.poll();
+        }
         self.tab_strip(ui);
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.page(ui));
-        ui.ctx().request_repaint_after(FRAME_INTERVAL);
+        ui.ctx().request_repaint_after(IDLE_INTERVAL);
     }
 
     fn page(&mut self, ui: &mut egui::Ui) {
@@ -199,7 +213,8 @@ impl BrowserApp {
 
         self.engine.request_frame();
         if let Some(frame) = self.engine.take_frame() {
-            let image = egui::ColorImage::from_rgba_unmultiplied(
+            // Pages are opaque: no need to convert the transparency of every pixel.
+            let image = egui::ColorImage::from_rgba_premultiplied(
                 [frame.width as usize, frame.height as usize],
                 &frame.rgba,
             );
@@ -215,10 +230,11 @@ impl BrowserApp {
             }
         }
         if let Some(texture) = &self.texture {
-            ui.put(
-                rect,
-                egui::Image::new(texture).fit_to_exact_size(rect.size()),
-            );
+            // Drawn at its own size, not stretched, until the page has followed a resize.
+            let area = egui::Rect::from_min_size(rect.min, texture.resolution_vec2() / scale);
+            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+            ui.painter_at(rect)
+                .image(texture.id(), area, uv, egui::Color32::WHITE);
         }
         self.show_select_popup(ui.ctx(), rect, scale);
     }
@@ -354,7 +370,7 @@ mod tests {
     use super::*;
     use crate::engine::{
         Cursor, EngineError, Frame, InputEvent, Key, PageState, SelectItem, SelectMenu,
-        SelectOption, Tab,
+        SelectOption, Tab, Waker,
     };
 
     #[derive(Default)]
@@ -398,6 +414,7 @@ mod tests {
                 id: TabId(id),
                 url: None,
                 title: Some(format!("tab {id}")),
+                loading: false,
             };
             let log = self.0.borrow();
             std::iter::once(0)
@@ -440,6 +457,8 @@ mod tests {
             self.0.borrow_mut().input.push(event);
         }
         fn poll(&mut self) {}
+        fn poll_until(&mut self, _deadline: Instant) {}
+        fn set_waker(&mut self, _waker: Waker) {}
         fn state(&self) -> PageState {
             PageState {
                 security: self.0.borrow().security,

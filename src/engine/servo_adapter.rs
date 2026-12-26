@@ -2,7 +2,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
@@ -10,18 +12,21 @@ use servo::{
     Code, CreateNewWebViewRequest, DeviceIntRect, DeviceIntSize, DevicePoint, EmbedderControl,
     EmbedderControlId, KeyState, KeyboardEvent, LoadStatus, Location, MouseButtonAction,
     MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NamedKey, NavigationRequest,
-    RenderingContext, SelectElement, SelectElementOption, SelectElementOptionOrOptgroup, Servo,
-    ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
-    WebViewPoint, WheelDelta, WheelEvent, WheelMode,
+    Preferences, RenderingContext, SelectElement, SelectElementOption,
+    SelectElementOptionOrOptgroup, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
+    WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
 use url::{Host, Url};
 
+use super::http_cache::HttpCacheFiles;
 use super::{
     Cursor, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, PageState, Point,
-    Security, SelectItem, SelectMenu, SelectOption, Tab, TabId, WebEngine, validate_url,
+    Security, SelectItem, SelectMenu, SelectOption, Tab, TabId, Waker, WebEngine, validate_url,
 };
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
+/// Files are stored uncompressed: a single site can take tens of megabytes.
+const HTTP_CACHE_SIZE: u64 = 200 * 1024 * 1024;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// A list closed sooner than this after opening was closed by Servo, not by the user.
 const EARLY_CLOSE: Duration = Duration::from_millis(100);
@@ -29,6 +34,54 @@ const EARLY_CLOSE: Duration = Duration::from_millis(100);
 const POPUP_DELAY: Duration = Duration::from_secs(5);
 /// Title of the page Servo shows instead of a site with an invalid certificate.
 const CERTIFICATE_ERROR_TITLE: &str = "Certificate error";
+
+/// Lets Servo threads wake up the interface, and `poll_until` sleep in the meantime.
+#[derive(Default)]
+struct WakeState {
+    pending: Mutex<bool>,
+    changed: Condvar,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl WakeState {
+    fn wake(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        // Servo wakes for every message: once is enough until the next poll.
+        if std::mem::replace(&mut *pending, true) {
+            return;
+        }
+        drop(pending);
+        self.changed.notify_one();
+        let waker = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(waker) = &*waker {
+            waker();
+        }
+    }
+
+    /// To be called before processing events, so that none is missed.
+    fn clear(&self) {
+        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = false;
+    }
+
+    fn wait(&self, timeout: Duration) {
+        let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self
+            .changed
+            .wait_timeout_while(pending, timeout, |pending| !*pending);
+    }
+}
+
+struct EventLoopWaker(Arc<WakeState>);
+
+impl servo::EventLoopWaker for EventLoopWaker {
+    fn clone_box(&self) -> Box<dyn servo::EventLoopWaker> {
+        Box::new(Self(self.0.clone()))
+    }
+
+    fn wake(&self) {
+        self.0.wake();
+    }
+}
 
 struct ServoTab {
     id: TabId,
@@ -43,6 +96,16 @@ struct OpenSelect {
     element: SelectElement,
     menu: Rc<SelectMenu>,
     since: Instant,
+}
+
+impl ServoTab {
+    fn is_loading(&self) -> bool {
+        self.pending_load.is_some()
+            || !matches!(
+                self.webview.load_status(),
+                LoadStatus::Complete | LoadStatus::Stopped
+            )
+    }
 }
 
 /// State shared between the engine and the callbacks of every tab.
@@ -351,6 +414,8 @@ fn to_servo_event(event: InputEvent) -> servo::InputEvent {
 /// [`WebEngine`] backed by Servo, rendering offscreen with the software renderer.
 pub struct ServoEngine {
     servo: Servo,
+    http_cache: Option<HttpCacheFiles>,
+    wake: Arc<WakeState>,
     shared: Rc<Shared>,
     /// Never empty.
     tabs: Vec<ServoTab>,
@@ -467,7 +532,22 @@ impl ServoEngine {
         }
     }
 
+    /// Keeps nothing on disk.
     pub fn new() -> Result<Self, EngineError> {
+        Self::start(None)
+    }
+
+    /// Keeps downloaded files in `directory`, so that sites load faster the next time Brisane is
+    /// started. Works without it if it cannot be used, for example by a second instance.
+    pub fn with_cache(directory: &Path) -> Result<Self, EngineError> {
+        let cache = HttpCacheFiles::open(directory).unwrap_or_else(|error| {
+            eprintln!("brisane: cannot use the disk cache: {error}");
+            None
+        });
+        Self::start(cache)
+    }
+
+    fn start(http_cache: Option<HttpCacheFiles>) -> Result<Self, EngineError> {
         // Installing the provider fails if one is already installed, which is fine.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
@@ -479,7 +559,19 @@ impl ServoEngine {
             .make_current()
             .map_err(|e| EngineError::Backend(format!("{e:?}")))?;
 
-        let servo = ServoBuilder::default().build();
+        let wake = Arc::new(WakeState::default());
+        let mut preferences = Preferences::default();
+        if let Some(path) = http_cache
+            .as_ref()
+            .and_then(|cache| cache.database.to_str())
+        {
+            preferences.network_http_disk_cache = path.to_owned();
+            preferences.network_http_disk_cache_size = HTTP_CACHE_SIZE;
+        }
+        let servo = ServoBuilder::default()
+            .preferences(preferences)
+            .event_loop_waker(Box::new(EventLoopWaker(wake.clone())))
+            .build();
         let shared = Rc::new(Shared {
             rendering_context: rendering_context.clone(),
             opened: RefCell::default(),
@@ -504,6 +596,8 @@ impl ServoEngine {
 
         Ok(Self {
             servo,
+            http_cache,
+            wake,
             shared,
             tabs: vec![ServoTab {
                 id: TabId(0),
@@ -521,6 +615,15 @@ impl ServoEngine {
     }
 }
 
+impl Drop for ServoEngine {
+    fn drop(&mut self) {
+        // Servo only writes its cache when asked to.
+        if self.http_cache.is_some() {
+            self.servo.network_manager().store_http_cache_to_disk();
+        }
+    }
+}
+
 impl WebEngine for ServoEngine {
     fn tabs(&self) -> Vec<Tab> {
         self.tabs
@@ -529,6 +632,7 @@ impl WebEngine for ServoEngine {
                 id: tab.id,
                 url: tab.webview.url().map(|url| url.to_string()),
                 title: tab.webview.page_title(),
+                loading: tab.is_loading(),
             })
             .collect()
     }
@@ -628,7 +732,28 @@ impl WebEngine for ServoEngine {
             .notify_input_event(to_servo_event(event));
     }
 
+    fn poll_until(&mut self, deadline: Instant) {
+        loop {
+            self.poll();
+            let now = Instant::now();
+            if now >= deadline || self.active().delegate.new_frame_ready.get() {
+                return;
+            }
+            self.wake.wait(deadline - now);
+        }
+    }
+
+    fn set_waker(&mut self, waker: Waker) {
+        let mut slot = self
+            .wake
+            .waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(waker);
+    }
+
     fn poll(&mut self) {
+        self.wake.clear();
         self.servo.spin_event_loop();
         self.update_tabs();
         self.reopen_select();
@@ -638,10 +763,7 @@ impl WebEngine for ServoEngine {
         PageState {
             url: self.active().webview.url().map(|u| u.to_string()),
             title: self.active().webview.page_title(),
-            loading: !matches!(
-                self.active().webview.load_status(),
-                LoadStatus::Complete | LoadStatus::Stopped
-            ),
+            loading: self.active().is_loading(),
             can_go_back: self.active().webview.can_go_back(),
             can_go_forward: self.active().webview.can_go_forward(),
             security: self

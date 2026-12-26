@@ -9,6 +9,10 @@ const MAX_WIDTH: f32 = 180.0;
 const MIN_WIDTH: f32 = 60.0;
 const CLOSE_WIDTH: f32 = 20.0;
 const NEW_TAB_WIDTH: f32 = 40.0;
+const SPINNER_WIDTH: f32 = 16.0;
+const SPINNER_DOTS: usize = 8;
+/// Slow on purpose: redrawing the interface takes time away from the page being loaded.
+const SPINNER_STEP: f64 = 0.1;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum TabAction {
@@ -26,8 +30,8 @@ pub(super) fn show(
 ) -> Option<TabAction> {
     let mut action = None;
     let share = (ui.available_width() - NEW_TAB_WIDTH) / tabs.len().max(1) as f32;
-    let width =
-        (share - CLOSE_WIDTH - 2.0 * ui.spacing().item_spacing.x).clamp(MIN_WIDTH, MAX_WIDTH);
+    let width = (share - SPINNER_WIDTH - CLOSE_WIDTH - 3.0 * ui.spacing().item_spacing.x)
+        .clamp(MIN_WIDTH, MAX_WIDTH);
     egui::ScrollArea::horizontal()
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .show(ui, |ui| {
@@ -35,6 +39,7 @@ pub(super) fn show(
                 for tab in tabs {
                     ui.push_id(tab.id.0, |ui| {
                         let is_active = tab.id == active;
+                        spinner(ui, tab.loading);
                         let label = ui.add_sized(
                             [width, ui.spacing().interact_size.y],
                             egui::Button::selectable(is_active, label(tab)).truncate(),
@@ -60,6 +65,29 @@ pub(super) fn show(
             });
         });
     action
+}
+
+/// Turning dots while a page loads. Takes the same room when it is done, so that tabs do not move.
+fn spinner(ui: &mut egui::Ui, loading: bool) {
+    let size = egui::vec2(SPINNER_WIDTH, ui.spacing().interact_size.y);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if !loading {
+        return;
+    }
+    let step = (ui.input(|i| i.time) / SPINNER_STEP) as usize;
+    let color = ui.visuals().strong_text_color();
+    for dot in 0..SPINNER_DOTS {
+        let angle = std::f32::consts::TAU * dot as f32 / SPINNER_DOTS as f32;
+        let position = rect.center() + 5.0 * egui::Vec2::angled(angle);
+        // The brightest dot leads, the ones behind it fade out.
+        let age = (step + SPINNER_DOTS - dot) % SPINNER_DOTS;
+        let opacity = 1.0 - age as f32 / SPINNER_DOTS as f32;
+        ui.painter()
+            .circle_filled(position, 1.3, color.gamma_multiply(opacity));
+    }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_secs_f64(SPINNER_STEP));
+    response.on_hover_text("Loading");
 }
 
 fn label(tab: &Tab) -> &str {
