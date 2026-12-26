@@ -5,12 +5,14 @@
 //! be replaced by writing a new adapter.
 
 mod cursor;
+mod dialog;
 mod http_cache;
 mod input;
 mod select;
 mod servo_adapter;
 
 pub use cursor::Cursor;
+pub use dialog::{Dialog, DialogAnswer, DialogKind};
 pub use input::{InputEvent, Key, Modifiers, MouseButton, Point};
 pub use select::{SelectItem, SelectMenu, SelectOption};
 pub use servo_adapter::ServoEngine;
@@ -133,6 +135,12 @@ pub trait WebEngine {
     /// Closes the drop-down list with the ids of the chosen options, or `None` to leave the
     /// selection as it was.
     fn close_select_menu(&mut self, chosen: Option<Vec<usize>>);
+    /// The message box opened by the page, if any. The same `Rc` is returned for as long as it
+    /// stays open. The page is suspended until [`WebEngine::answer_dialog`] is called.
+    fn dialog(&self) -> Option<Rc<Dialog>>;
+    /// Closes the message box. With `block_next`, the page cannot open any other until the next
+    /// one is loaded.
+    fn answer_dialog(&mut self, answer: DialogAnswer, block_next: bool);
     /// Asks the engine to render the current page. The result is delivered by a later
     /// [`WebEngine::poll`] and retrieved with [`WebEngine::take_frame`].
     fn request_frame(&mut self);

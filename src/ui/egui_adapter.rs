@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use super::egui_dialog::DialogBox;
 use super::egui_input::{InputTranslator, to_cursor_icon};
 use super::egui_select::{SelectOutcome, SelectPopup};
 use super::egui_tabs::{self, TabAction};
@@ -59,6 +60,7 @@ struct BrowserApp {
     /// The address bar just got the focus and its content is still to be selected.
     select_address: bool,
     select_popup: Option<SelectPopup>,
+    dialog: Option<DialogBox>,
     /// Tab the state above belongs to.
     tab: TabId,
     focus_address: bool,
@@ -78,6 +80,7 @@ impl BrowserApp {
             focus_page: false,
             select_address: false,
             select_popup: None,
+            dialog: None,
         }
     }
 
@@ -174,6 +177,7 @@ impl BrowserApp {
             self.address = displayed_address(url);
             self.error = None;
             self.select_popup = None;
+            self.dialog = None;
             self.texture = None;
             self.focus_page = !self.focus_address;
             // The active tab changed after the strip was drawn.
@@ -237,6 +241,24 @@ impl BrowserApp {
                 .image(texture.id(), area, uv, egui::Color32::WHITE);
         }
         self.show_select_popup(ui.ctx(), rect, scale);
+        self.show_dialog(ui.ctx(), rect);
+    }
+
+    fn show_dialog(&mut self, ctx: &egui::Context, page: egui::Rect) {
+        let Some(dialog) = self.engine.dialog() else {
+            self.dialog = None;
+            return;
+        };
+        let current = match self.dialog.take() {
+            Some(current) if current.is_for(&dialog) => current,
+            _ => DialogBox::new(dialog),
+        };
+        if let Some(outcome) = self.dialog.insert(current).show(ctx, page) {
+            self.engine
+                .answer_dialog(outcome.answer, outcome.block_next);
+            self.dialog = None;
+            self.focus_page = true;
+        }
     }
 
     fn show_select_popup(&mut self, ctx: &egui::Context, page: egui::Rect, scale: f32) {
@@ -270,13 +292,14 @@ impl BrowserApp {
         // away from the page when an option is clicked. Keep it: Servo closes the list and ignores
         // the choice as soon as the element loses the focus.
         let list_open = self.select_popup.is_some();
+        let dialog_open = self.dialog.is_some();
         let pressed_on_page = ui.input(|i| {
             i.events.iter().any(|event| {
                 matches!(event, egui::Event::PointerButton { pos, pressed, .. }
                     if rect.contains(*pos) && (*pressed || list_open))
             })
         });
-        if pressed_on_page || std::mem::take(&mut self.focus_page) {
+        if !dialog_open && (pressed_on_page || std::mem::take(&mut self.focus_page)) {
             response.request_focus();
         }
         // Tab, arrows and Escape belong to the page while it has the focus.
@@ -298,7 +321,7 @@ impl BrowserApp {
         // The page still gets the release of what was pressed before the list appeared.
         let events = ui.input(|i| {
             let mut events = i.events.clone();
-            if list_open {
+            if list_open || dialog_open {
                 events.retain(is_release);
             }
             self.input
@@ -369,8 +392,8 @@ mod tests {
 
     use super::*;
     use crate::engine::{
-        Cursor, EngineError, Frame, InputEvent, Key, PageState, SelectItem, SelectMenu,
-        SelectOption, Tab, Waker,
+        Cursor, Dialog, DialogAnswer, DialogKind, EngineError, Frame, InputEvent, Key, PageState,
+        SelectItem, SelectMenu, SelectOption, Tab, Waker,
     };
 
     #[derive(Default)]
@@ -386,6 +409,9 @@ mod tests {
         input: Vec<InputEvent>,
         select_menu: Option<Rc<SelectMenu>>,
         closed_with: Option<Option<Vec<usize>>>,
+        dialog: Option<Rc<Dialog>>,
+        answer: Option<(DialogAnswer, bool)>,
+        loading: bool,
     }
 
     impl Log {
@@ -414,7 +440,7 @@ mod tests {
                 id: TabId(id),
                 url: None,
                 title: Some(format!("tab {id}")),
-                loading: false,
+                loading: self.0.borrow().loading,
             };
             let log = self.0.borrow();
             std::iter::once(0)
@@ -476,6 +502,14 @@ mod tests {
             log.select_menu = None;
             log.closed_with = Some(chosen);
         }
+        fn dialog(&self) -> Option<Rc<Dialog>> {
+            self.0.borrow().dialog.clone()
+        }
+        fn answer_dialog(&mut self, answer: DialogAnswer, block_next: bool) {
+            let mut log = self.0.borrow_mut();
+            log.dialog = None;
+            log.answer = Some((answer, block_next));
+        }
         fn request_frame(&mut self) {}
         fn take_frame(&mut self) -> Option<Frame> {
             None
@@ -499,6 +533,15 @@ mod tests {
             // Widgets only react to the pointer once they have been laid out.
             harness.frame(vec![]);
             harness
+        }
+
+        fn circles(&mut self) -> usize {
+            let input = egui::RawInput::default();
+            let mut output = self.ctx.run_ui(input, |ui| self.app.show(ui));
+            output.textures_delta.clear();
+            let is_circle =
+                |shape: &&egui::epaint::ClippedShape| matches!(shape.shape, egui::Shape::Circle(_));
+            output.shapes.iter().filter(is_circle).count()
         }
 
         /// All the text currently on screen.
@@ -717,6 +760,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn open_dialog(kind: DialogKind, repeated: bool) -> Harness {
+        let mut harness = Harness::new();
+        harness.click(700.0, 500.0);
+        harness.log.borrow_mut().input.clear();
+        harness.log.borrow_mut().dialog = Some(Rc::new(Dialog {
+            site: "example.com".to_owned(),
+            message: "Hello".to_owned(),
+            kind,
+            repeated,
+        }));
+        for _ in 0..3 {
+            harness.frame(vec![]);
+        }
+        harness
+    }
+
+    #[test]
+    fn a_prompt_is_answered_with_the_keyboard() {
+        let prompt = DialogKind::Prompt {
+            default: "a".to_owned(),
+        };
+        let mut harness = open_dialog(prompt.clone(), false);
+        harness.press(egui::Key::End);
+        harness.frame(vec![egui::Event::Text("b".to_owned())]);
+        harness.press(egui::Key::Enter);
+        let accepted = DialogAnswer::Accepted("ab".to_owned());
+        assert_eq!(harness.log.borrow().answer, Some((accepted, false)));
+        // The page gets the focus back, but nothing of what was typed.
+        assert!(harness.log.borrow().focused);
+        assert_eq!(harness.log.borrow_mut().take_pressed_keys(), []);
+
+        let mut harness = open_dialog(prompt, false);
+        harness.press(egui::Key::Escape);
+        let answer = harness.log.borrow().answer.clone();
+        assert_eq!(answer, Some((DialogAnswer::Cancelled, false)));
+    }
+
+    #[test]
+    fn a_dialog_names_its_site_and_suspends_the_page() {
+        let mut harness = open_dialog(DialogKind::Confirm, false);
+        let text = harness.text();
+        for expected in ["example.com says", "Hello", "OK", "Cancel"] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!text.contains("Block"), "{text}");
+
+        harness.click(20.0, 580.0);
+        let log = harness.log.borrow();
+        assert!(log.input.is_empty() && log.answer.is_none());
+    }
+
+    #[test]
+    fn repeated_dialogs_can_be_blocked() {
+        let mut harness = open_dialog(DialogKind::Alert, true);
+        let text = harness.text();
+        assert!(text.contains("Block further messages"), "{text}");
+        assert!(!text.contains("Cancel"), "{text}");
+    }
+
+    #[test]
+    fn tabs_show_when_their_page_is_loading() {
+        let mut harness = Harness::new();
+        let idle = harness.circles();
+        harness.log.borrow_mut().loading = true;
+        assert!(harness.circles() > idle);
     }
 
     #[test]

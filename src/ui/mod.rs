@@ -5,6 +5,7 @@
 //! be replaced by writing a new adapter.
 
 mod egui_adapter;
+mod egui_dialog;
 mod egui_input;
 mod egui_select;
 mod egui_tabs;

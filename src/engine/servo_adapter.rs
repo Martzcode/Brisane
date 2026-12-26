@@ -13,15 +13,17 @@ use servo::{
     EmbedderControlId, KeyState, KeyboardEvent, LoadStatus, Location, MouseButtonAction,
     MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NamedKey, NavigationRequest,
     Preferences, RenderingContext, SelectElement, SelectElementOption,
-    SelectElementOptionOrOptgroup, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
-    WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
+    SelectElementOptionOrOptgroup, Servo, ServoBuilder, SimpleDialog, SoftwareRenderingContext,
+    WebView, WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint, WheelDelta, WheelEvent,
+    WheelMode,
 };
 use url::{Host, Url};
 
 use super::http_cache::HttpCacheFiles;
 use super::{
-    Cursor, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, PageState, Point,
-    Security, SelectItem, SelectMenu, SelectOption, Tab, TabId, Waker, WebEngine, validate_url,
+    Cursor, Dialog, DialogAnswer, DialogKind, EngineError, Frame, InputEvent, Key, Modifiers,
+    MouseButton, PageState, Point, Security, SelectItem, SelectMenu, SelectOption, Tab, TabId,
+    Waker, WebEngine, validate_url,
 };
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
@@ -126,6 +128,10 @@ struct Delegate {
     new_frame_ready: Cell<bool>,
     select: RefCell<Option<OpenSelect>>,
     select_closed_early: Cell<bool>,
+    dialog: RefCell<Option<(SimpleDialog, Rc<Dialog>)>>,
+    /// Message boxes opened by the page since it was loaded.
+    dialog_count: Cell<u32>,
+    dialogs_blocked: Cell<bool>,
 }
 
 impl Delegate {
@@ -135,11 +141,58 @@ impl Delegate {
             new_frame_ready: Cell::default(),
             select: RefCell::default(),
             select_closed_early: Cell::default(),
+            dialog: RefCell::default(),
+            dialog_count: Cell::default(),
+            dialogs_blocked: Cell::default(),
         }
     }
 }
 
+impl Delegate {
+    /// To be called when a page is loaded: each one starts with a clean record.
+    fn allow_dialogs(&self) {
+        self.dialog_count.set(0);
+        self.dialogs_blocked.set(false);
+    }
+
+    fn show_dialog(&self, webview: &WebView, dialog: SimpleDialog) {
+        // Dropping the dialog answers as if the user had cancelled it.
+        if self.dialogs_blocked.get() {
+            return;
+        }
+        let (message, kind) = match &dialog {
+            SimpleDialog::Alert(alert) => (alert.message(), DialogKind::Alert),
+            SimpleDialog::Confirm(confirm) => (confirm.message(), DialogKind::Confirm),
+            SimpleDialog::Prompt(prompt) => (
+                prompt.message(),
+                DialogKind::Prompt {
+                    default: prompt.current_value().to_owned(),
+                },
+            ),
+        };
+        let site = webview
+            .url()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "This page".to_owned());
+        let description = Rc::new(Dialog {
+            site,
+            message: message.to_owned(),
+            kind,
+            repeated: self.dialog_count.get() > 0,
+        });
+        self.dialog_count.set(self.dialog_count.get() + 1);
+        self.dialog.replace(Some((dialog, description)));
+    }
+}
+
 impl WebViewDelegate for Delegate {
+    fn notify_load_status_changed(&self, _webview: WebView, status: LoadStatus) {
+        // Servo does not report the start of a reload, only what follows.
+        if matches!(status, LoadStatus::Started | LoadStatus::HeadParsed) {
+            self.allow_dialogs();
+        }
+    }
+
     /// Servo does not block popups: allow one tab for each action of the user, and only if the
     /// page asks soon enough. Dropping the request denies it.
     fn request_create_new(&self, parent: WebView, request: CreateNewWebViewRequest) {
@@ -177,10 +230,11 @@ impl WebViewDelegate for Delegate {
         self.new_frame_ready.set(true);
     }
 
-    /// Only drop-down lists are supported. Dropping any other control makes Servo carry on as if
-    /// the user had dismissed it.
-    fn show_embedder_control(&self, _webview: WebView, control: EmbedderControl) {
-        if let EmbedderControl::SelectElement(element) = control {
+    /// Dropping an unsupported control makes Servo carry on as if the user had dismissed it.
+    fn show_embedder_control(&self, webview: WebView, control: EmbedderControl) {
+        if let EmbedderControl::SimpleDialog(dialog) = control {
+            self.show_dialog(&webview, dialog);
+        } else if let EmbedderControl::SelectElement(element) = control {
             let menu = Rc::new(to_select_menu(&element));
             self.select.replace(Some(OpenSelect {
                 element,
@@ -432,6 +486,14 @@ impl ServoEngine {
         &self.tabs[self.active]
     }
 
+    /// A page waiting for an answer cannot be replaced: cancel its message box, and the ones it
+    /// would open next.
+    fn leave_dialog(&mut self) {
+        if self.dialog().is_some() {
+            self.answer_dialog(DialogAnswer::Cancelled, true);
+        }
+    }
+
     fn next_id(&mut self) -> TabId {
         self.next_id += 1;
         TabId(self.next_id)
@@ -666,6 +728,7 @@ impl WebEngine for ServoEngine {
 
     fn load_url(&mut self, url: &str) -> Result<(), EngineError> {
         let url = validate_url(url)?;
+        self.leave_dialog();
         let tab = &mut self.tabs[self.active];
         if tab.ready {
             tab.webview.load(url);
@@ -676,16 +739,24 @@ impl WebEngine for ServoEngine {
     }
 
     fn reload(&mut self) {
+        // The page being left must stay silent if it was waiting for an answer.
+        if self.dialog().is_some() {
+            self.leave_dialog();
+        } else {
+            self.active().delegate.allow_dialogs();
+        }
         self.active().webview.reload();
     }
 
     fn go_back(&mut self) {
+        self.leave_dialog();
         if self.active().webview.can_go_back() {
             self.active().webview.go_back(1);
         }
     }
 
     fn go_forward(&mut self) {
+        self.leave_dialog();
         if self.active().webview.can_go_forward() {
             self.active().webview.go_forward(1);
         }
@@ -791,6 +862,32 @@ impl WebEngine for ServoEngine {
                 element.select(chosen);
             }
             element.submit();
+        }
+    }
+
+    fn dialog(&self) -> Option<Rc<Dialog>> {
+        let dialog = self.active().delegate.dialog.borrow();
+        dialog.as_ref().map(|(_, description)| description.clone())
+    }
+
+    fn answer_dialog(&mut self, answer: DialogAnswer, block_next: bool) {
+        let delegate = &self.active().delegate;
+        delegate.dialogs_blocked.set(block_next);
+        let dialog = delegate.dialog.take();
+        match (dialog, answer) {
+            (None, _) => {}
+            (Some((SimpleDialog::Prompt(mut prompt), _)), DialogAnswer::Accepted(text)) => {
+                prompt.set_current_value(&text);
+                prompt.confirm();
+            }
+            (Some((SimpleDialog::Alert(alert), _)), _) => alert.confirm(),
+            (Some((SimpleDialog::Confirm(confirm), _)), DialogAnswer::Accepted(_)) => {
+                confirm.confirm();
+            }
+            (Some((SimpleDialog::Confirm(confirm), _)), DialogAnswer::Cancelled) => {
+                confirm.dismiss();
+            }
+            (Some((SimpleDialog::Prompt(prompt), _)), DialogAnswer::Cancelled) => prompt.dismiss(),
         }
     }
 
