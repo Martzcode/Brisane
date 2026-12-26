@@ -8,8 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use brisane::engine::{
-    Cursor, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, Point, SelectItem,
-    ServoEngine, WebEngine,
+    Cursor, DialogAnswer, DialogKind, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton,
+    Point, SelectItem, ServoEngine, WebEngine,
 };
 
 const TITLE: &str = "Brisane test page";
@@ -58,6 +58,10 @@ fn serve_page() -> String {
                 }
                 let page = if buf[..read].starts_with(b"GET /input ") {
                     INPUT_PAGE
+                } else if buf[..read].starts_with(b"GET /fonts ") {
+                    FONT_PAGE
+                } else if buf[..read].starts_with(b"GET /dialogs ") {
+                    DIALOG_PAGE
                 } else {
                     PAGE
                 };
@@ -131,6 +135,62 @@ fn check_cursor(engine: &mut ServoEngine, x: f32, y: f32, cursor: Cursor) {
     wait_until(engine, &format!("{cursor:?} cursor"), |e| {
         e.cursor() == cursor
     });
+}
+
+/// Sites wait for this answer before drawing in a canvas.
+const FONT_PAGE: &str = r#"<!DOCTYPE html><title>fonts</title><script>
+document.fonts.load("10px sans-serif").then(() => document.title = "fonts ready");
+</script>"#;
+
+/// The page runs each step in turn, and puts the answers in its title.
+const DIALOG_PAGE: &str = r#"<!DOCTYPE html><title>dialogs</title><script>
+setTimeout(() => {
+    alert("one");
+    const answers = [confirm("two"), confirm("three"), prompt("four", "default"), prompt("five")];
+    document.title = "answers " + JSON.stringify(answers);
+    alert("blocked from here");
+    document.title = "done " + confirm("blocked too");
+}, 0);
+</script>"#;
+
+fn check_dialogs(engine: &mut ServoEngine, root: &str) {
+    engine
+        .load_url(&format!("{root}dialogs"))
+        .expect("load_url");
+    let accept = |text: &str| DialogAnswer::Accepted(text.to_owned());
+    let steps = [
+        ("one", accept(""), false),
+        ("two", accept(""), false),
+        ("three", DialogAnswer::Cancelled, false),
+        ("four", accept("typed"), false),
+        ("five", DialogAnswer::Cancelled, false),
+        ("blocked from here", accept(""), true),
+    ];
+    for (index, (message, answer, block_next)) in steps.into_iter().enumerate() {
+        wait_until(engine, message, |e| {
+            e.dialog().is_some_and(|dialog| dialog.message == message)
+        });
+        let dialog = engine.dialog().expect("dialog");
+        assert_eq!(dialog.site, "127.0.0.1");
+        assert_eq!(dialog.repeated, index > 0);
+        if message == "four" {
+            let default = "default".to_owned();
+            assert_eq!(dialog.kind, DialogKind::Prompt { default });
+        }
+        if message == "blocked from here" {
+            let answers = r#"answers [true,false,"typed",null]"#;
+            assert_eq!(engine.state().title.as_deref(), Some(answers));
+        }
+        engine.answer_dialog(answer, block_next);
+    }
+    wait_for_title(engine, "done false");
+
+    // Leaving a page that waits for an answer must work, and the next page can open dialogs again.
+    engine.reload();
+    wait_until(engine, "the first dialog again", |e| e.dialog().is_some());
+    engine.load_url(root).expect("load_url");
+    wait_for_title(engine, TITLE);
+    assert!(engine.dialog().is_none());
 }
 
 /// Center pixel of the next frame.
@@ -346,4 +406,8 @@ fn loads_and_renders_a_local_page() {
     engine.load_url(&format!("{url}input")).expect("load_url");
     wait_for_title(&mut engine, "input");
     check_tabs(&mut engine, &url);
+    check_dialogs(&mut engine, &url);
+
+    engine.load_url(&format!("{url}fonts")).expect("load_url");
+    wait_for_title(&mut engine, "fonts ready");
 }

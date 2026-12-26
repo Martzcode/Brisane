@@ -9,7 +9,10 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let engine = ServoEngine::new()?;
+    let engine = match brisane::storage::cache_dir() {
+        Some(directory) => ServoEngine::with_cache(&directory)?,
+        None => ServoEngine::new()?,
+    };
     Box::new(EguiUi).run(Box::new(engine))?;
     Ok(())
 }

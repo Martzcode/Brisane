@@ -2,7 +2,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
@@ -10,18 +12,23 @@ use servo::{
     Code, CreateNewWebViewRequest, DeviceIntRect, DeviceIntSize, DevicePoint, EmbedderControl,
     EmbedderControlId, KeyState, KeyboardEvent, LoadStatus, Location, MouseButtonAction,
     MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NamedKey, NavigationRequest,
-    RenderingContext, SelectElement, SelectElementOption, SelectElementOptionOrOptgroup, Servo,
-    ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
-    WebViewPoint, WheelDelta, WheelEvent, WheelMode,
+    Preferences, RenderingContext, SelectElement, SelectElementOption,
+    SelectElementOptionOrOptgroup, Servo, ServoBuilder, SimpleDialog, SoftwareRenderingContext,
+    WebView, WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint, WheelDelta, WheelEvent,
+    WheelMode,
 };
 use url::{Host, Url};
 
+use super::http_cache::HttpCacheFiles;
 use super::{
-    Cursor, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, PageState, Point,
-    Security, SelectItem, SelectMenu, SelectOption, Tab, TabId, WebEngine, validate_url,
+    Cursor, Dialog, DialogAnswer, DialogKind, EngineError, Frame, InputEvent, Key, Modifiers,
+    MouseButton, PageState, Point, Security, SelectItem, SelectMenu, SelectOption, Tab, TabId,
+    Waker, WebEngine, validate_url,
 };
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
+/// Files are stored uncompressed: a single site can take tens of megabytes.
+const HTTP_CACHE_SIZE: u64 = 200 * 1024 * 1024;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// A list closed sooner than this after opening was closed by Servo, not by the user.
 const EARLY_CLOSE: Duration = Duration::from_millis(100);
@@ -29,6 +36,54 @@ const EARLY_CLOSE: Duration = Duration::from_millis(100);
 const POPUP_DELAY: Duration = Duration::from_secs(5);
 /// Title of the page Servo shows instead of a site with an invalid certificate.
 const CERTIFICATE_ERROR_TITLE: &str = "Certificate error";
+
+/// Lets Servo threads wake up the interface, and `poll_until` sleep in the meantime.
+#[derive(Default)]
+struct WakeState {
+    pending: Mutex<bool>,
+    changed: Condvar,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl WakeState {
+    fn wake(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        // Servo wakes for every message: once is enough until the next poll.
+        if std::mem::replace(&mut *pending, true) {
+            return;
+        }
+        drop(pending);
+        self.changed.notify_one();
+        let waker = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(waker) = &*waker {
+            waker();
+        }
+    }
+
+    /// To be called before processing events, so that none is missed.
+    fn clear(&self) {
+        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = false;
+    }
+
+    fn wait(&self, timeout: Duration) {
+        let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self
+            .changed
+            .wait_timeout_while(pending, timeout, |pending| !*pending);
+    }
+}
+
+struct EventLoopWaker(Arc<WakeState>);
+
+impl servo::EventLoopWaker for EventLoopWaker {
+    fn clone_box(&self) -> Box<dyn servo::EventLoopWaker> {
+        Box::new(Self(self.0.clone()))
+    }
+
+    fn wake(&self) {
+        self.0.wake();
+    }
+}
 
 struct ServoTab {
     id: TabId,
@@ -43,6 +98,16 @@ struct OpenSelect {
     element: SelectElement,
     menu: Rc<SelectMenu>,
     since: Instant,
+}
+
+impl ServoTab {
+    fn is_loading(&self) -> bool {
+        self.pending_load.is_some()
+            || !matches!(
+                self.webview.load_status(),
+                LoadStatus::Complete | LoadStatus::Stopped
+            )
+    }
 }
 
 /// State shared between the engine and the callbacks of every tab.
@@ -63,6 +128,10 @@ struct Delegate {
     new_frame_ready: Cell<bool>,
     select: RefCell<Option<OpenSelect>>,
     select_closed_early: Cell<bool>,
+    dialog: RefCell<Option<(SimpleDialog, Rc<Dialog>)>>,
+    /// Message boxes opened by the page since it was loaded.
+    dialog_count: Cell<u32>,
+    dialogs_blocked: Cell<bool>,
 }
 
 impl Delegate {
@@ -72,11 +141,58 @@ impl Delegate {
             new_frame_ready: Cell::default(),
             select: RefCell::default(),
             select_closed_early: Cell::default(),
+            dialog: RefCell::default(),
+            dialog_count: Cell::default(),
+            dialogs_blocked: Cell::default(),
         }
     }
 }
 
+impl Delegate {
+    /// To be called when a page is loaded: each one starts with a clean record.
+    fn allow_dialogs(&self) {
+        self.dialog_count.set(0);
+        self.dialogs_blocked.set(false);
+    }
+
+    fn show_dialog(&self, webview: &WebView, dialog: SimpleDialog) {
+        // Dropping the dialog answers as if the user had cancelled it.
+        if self.dialogs_blocked.get() {
+            return;
+        }
+        let (message, kind) = match &dialog {
+            SimpleDialog::Alert(alert) => (alert.message(), DialogKind::Alert),
+            SimpleDialog::Confirm(confirm) => (confirm.message(), DialogKind::Confirm),
+            SimpleDialog::Prompt(prompt) => (
+                prompt.message(),
+                DialogKind::Prompt {
+                    default: prompt.current_value().to_owned(),
+                },
+            ),
+        };
+        let site = webview
+            .url()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "This page".to_owned());
+        let description = Rc::new(Dialog {
+            site,
+            message: message.to_owned(),
+            kind,
+            repeated: self.dialog_count.get() > 0,
+        });
+        self.dialog_count.set(self.dialog_count.get() + 1);
+        self.dialog.replace(Some((dialog, description)));
+    }
+}
+
 impl WebViewDelegate for Delegate {
+    fn notify_load_status_changed(&self, _webview: WebView, status: LoadStatus) {
+        // Servo does not report the start of a reload, only what follows.
+        if matches!(status, LoadStatus::Started | LoadStatus::HeadParsed) {
+            self.allow_dialogs();
+        }
+    }
+
     /// Servo does not block popups: allow one tab for each action of the user, and only if the
     /// page asks soon enough. Dropping the request denies it.
     fn request_create_new(&self, parent: WebView, request: CreateNewWebViewRequest) {
@@ -114,10 +230,11 @@ impl WebViewDelegate for Delegate {
         self.new_frame_ready.set(true);
     }
 
-    /// Only drop-down lists are supported. Dropping any other control makes Servo carry on as if
-    /// the user had dismissed it.
-    fn show_embedder_control(&self, _webview: WebView, control: EmbedderControl) {
-        if let EmbedderControl::SelectElement(element) = control {
+    /// Dropping an unsupported control makes Servo carry on as if the user had dismissed it.
+    fn show_embedder_control(&self, webview: WebView, control: EmbedderControl) {
+        if let EmbedderControl::SimpleDialog(dialog) = control {
+            self.show_dialog(&webview, dialog);
+        } else if let EmbedderControl::SelectElement(element) = control {
             let menu = Rc::new(to_select_menu(&element));
             self.select.replace(Some(OpenSelect {
                 element,
@@ -351,6 +468,8 @@ fn to_servo_event(event: InputEvent) -> servo::InputEvent {
 /// [`WebEngine`] backed by Servo, rendering offscreen with the software renderer.
 pub struct ServoEngine {
     servo: Servo,
+    http_cache: Option<HttpCacheFiles>,
+    wake: Arc<WakeState>,
     shared: Rc<Shared>,
     /// Never empty.
     tabs: Vec<ServoTab>,
@@ -365,6 +484,14 @@ pub struct ServoEngine {
 impl ServoEngine {
     fn active(&self) -> &ServoTab {
         &self.tabs[self.active]
+    }
+
+    /// A page waiting for an answer cannot be replaced: cancel its message box, and the ones it
+    /// would open next.
+    fn leave_dialog(&mut self) {
+        if self.dialog().is_some() {
+            self.answer_dialog(DialogAnswer::Cancelled, true);
+        }
     }
 
     fn next_id(&mut self) -> TabId {
@@ -467,7 +594,22 @@ impl ServoEngine {
         }
     }
 
+    /// Keeps nothing on disk.
     pub fn new() -> Result<Self, EngineError> {
+        Self::start(None)
+    }
+
+    /// Keeps downloaded files in `directory`, so that sites load faster the next time Brisane is
+    /// started. Works without it if it cannot be used, for example by a second instance.
+    pub fn with_cache(directory: &Path) -> Result<Self, EngineError> {
+        let cache = HttpCacheFiles::open(directory).unwrap_or_else(|error| {
+            eprintln!("brisane: cannot use the disk cache: {error}");
+            None
+        });
+        Self::start(cache)
+    }
+
+    fn start(http_cache: Option<HttpCacheFiles>) -> Result<Self, EngineError> {
         // Installing the provider fails if one is already installed, which is fine.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
@@ -479,7 +621,24 @@ impl ServoEngine {
             .make_current()
             .map_err(|e| EngineError::Backend(format!("{e:?}")))?;
 
-        let servo = ServoBuilder::default().build();
+        let wake = Arc::new(WakeState::default());
+        let mut preferences = Preferences {
+            // Sites wait for `document.fonts.load()` before drawing text or codes in a canvas, such
+            // as the login QR code of Facebook. Servo has it, but does not enable it yet.
+            dom_fontface_enabled: true,
+            ..Preferences::default()
+        };
+        if let Some(path) = http_cache
+            .as_ref()
+            .and_then(|cache| cache.database.to_str())
+        {
+            preferences.network_http_disk_cache = path.to_owned();
+            preferences.network_http_disk_cache_size = HTTP_CACHE_SIZE;
+        }
+        let servo = ServoBuilder::default()
+            .preferences(preferences)
+            .event_loop_waker(Box::new(EventLoopWaker(wake.clone())))
+            .build();
         let shared = Rc::new(Shared {
             rendering_context: rendering_context.clone(),
             opened: RefCell::default(),
@@ -504,6 +663,8 @@ impl ServoEngine {
 
         Ok(Self {
             servo,
+            http_cache,
+            wake,
             shared,
             tabs: vec![ServoTab {
                 id: TabId(0),
@@ -521,6 +682,15 @@ impl ServoEngine {
     }
 }
 
+impl Drop for ServoEngine {
+    fn drop(&mut self) {
+        // Servo only writes its cache when asked to.
+        if self.http_cache.is_some() {
+            self.servo.network_manager().store_http_cache_to_disk();
+        }
+    }
+}
+
 impl WebEngine for ServoEngine {
     fn tabs(&self) -> Vec<Tab> {
         self.tabs
@@ -529,6 +699,7 @@ impl WebEngine for ServoEngine {
                 id: tab.id,
                 url: tab.webview.url().map(|url| url.to_string()),
                 title: tab.webview.page_title(),
+                loading: tab.is_loading(),
             })
             .collect()
     }
@@ -562,6 +733,7 @@ impl WebEngine for ServoEngine {
 
     fn load_url(&mut self, url: &str) -> Result<(), EngineError> {
         let url = validate_url(url)?;
+        self.leave_dialog();
         let tab = &mut self.tabs[self.active];
         if tab.ready {
             tab.webview.load(url);
@@ -572,16 +744,24 @@ impl WebEngine for ServoEngine {
     }
 
     fn reload(&mut self) {
+        // The page being left must stay silent if it was waiting for an answer.
+        if self.dialog().is_some() {
+            self.leave_dialog();
+        } else {
+            self.active().delegate.allow_dialogs();
+        }
         self.active().webview.reload();
     }
 
     fn go_back(&mut self) {
+        self.leave_dialog();
         if self.active().webview.can_go_back() {
             self.active().webview.go_back(1);
         }
     }
 
     fn go_forward(&mut self) {
+        self.leave_dialog();
         if self.active().webview.can_go_forward() {
             self.active().webview.go_forward(1);
         }
@@ -628,7 +808,28 @@ impl WebEngine for ServoEngine {
             .notify_input_event(to_servo_event(event));
     }
 
+    fn poll_until(&mut self, deadline: Instant) {
+        loop {
+            self.poll();
+            let now = Instant::now();
+            if now >= deadline || self.active().delegate.new_frame_ready.get() {
+                return;
+            }
+            self.wake.wait(deadline - now);
+        }
+    }
+
+    fn set_waker(&mut self, waker: Waker) {
+        let mut slot = self
+            .wake
+            .waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(waker);
+    }
+
     fn poll(&mut self) {
+        self.wake.clear();
         self.servo.spin_event_loop();
         self.update_tabs();
         self.reopen_select();
@@ -638,10 +839,7 @@ impl WebEngine for ServoEngine {
         PageState {
             url: self.active().webview.url().map(|u| u.to_string()),
             title: self.active().webview.page_title(),
-            loading: !matches!(
-                self.active().webview.load_status(),
-                LoadStatus::Complete | LoadStatus::Stopped
-            ),
+            loading: self.active().is_loading(),
             can_go_back: self.active().webview.can_go_back(),
             can_go_forward: self.active().webview.can_go_forward(),
             security: self
@@ -669,6 +867,32 @@ impl WebEngine for ServoEngine {
                 element.select(chosen);
             }
             element.submit();
+        }
+    }
+
+    fn dialog(&self) -> Option<Rc<Dialog>> {
+        let dialog = self.active().delegate.dialog.borrow();
+        dialog.as_ref().map(|(_, description)| description.clone())
+    }
+
+    fn answer_dialog(&mut self, answer: DialogAnswer, block_next: bool) {
+        let delegate = &self.active().delegate;
+        delegate.dialogs_blocked.set(block_next);
+        let dialog = delegate.dialog.take();
+        match (dialog, answer) {
+            (None, _) => {}
+            (Some((SimpleDialog::Prompt(mut prompt), _)), DialogAnswer::Accepted(text)) => {
+                prompt.set_current_value(&text);
+                prompt.confirm();
+            }
+            (Some((SimpleDialog::Alert(alert), _)), _) => alert.confirm(),
+            (Some((SimpleDialog::Confirm(confirm), _)), DialogAnswer::Accepted(_)) => {
+                confirm.confirm();
+            }
+            (Some((SimpleDialog::Confirm(confirm), _)), DialogAnswer::Cancelled) => {
+                confirm.dismiss();
+            }
+            (Some((SimpleDialog::Prompt(prompt), _)), DialogAnswer::Cancelled) => prompt.dismiss(),
         }
     }
 
