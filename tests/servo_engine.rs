@@ -65,6 +65,12 @@ fn serve_page() -> String {
                 } else {
                     PAGE
                 };
+                let deep = format!("<!DOCTYPE html><title>deep</title>{}", "<div>".repeat(1000));
+                let page = if buf[..read].starts_with(b"GET /deep ") {
+                    &deep
+                } else {
+                    page
+                };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
                      Connection: close\r\n\r\n{page}",
@@ -448,4 +454,8 @@ fn loads_and_renders_a_local_page() {
 
     engine.load_url(&format!("{url}fonts")).expect("load_url");
     wait_for_title(&mut engine, "fonts ready");
+
+    // Used to overflow a stack, which kills the whole process.
+    engine.load_url(&format!("{url}deep")).expect("load_url");
+    wait_for_title(&mut engine, "deep");
 }
