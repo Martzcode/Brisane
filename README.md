@@ -42,11 +42,10 @@ Download the file for your system from the [latest release](https://github.com/M
 | --- | --- | --- |
 | Windows (x64) | `.exe` | Portable, run it directly |
 | Windows (x64) | `.msix` | Trust the `.cer` certificate from the same release, then open the package |
-| macOS (Apple Silicon) | `.dmg` | Drag Brisane to Applications |
 | Debian, Ubuntu (x64) | `.deb` | `sudo apt install ./brisane_*_amd64.deb` |
 | Fedora, openSUSE (x64) | `.rpm` | `sudo dnf install ./brisane-*.x86_64.rpm` or `sudo zypper install ./brisane-*.x86_64.rpm` |
 
-The macOS build is not notarized: the first time, macOS asks you to allow it in **System Settings > Privacy & Security**.
+macOS packages are paused for now. You can still [build Brisane from source](#building-from-source) on a Mac.
 
 ## Roadmap
 
