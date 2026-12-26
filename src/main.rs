@@ -3,6 +3,7 @@ use brisane::launch::Options;
 use brisane::ui::{BrowserUi, EguiUi, normalize_address};
 
 fn main() {
+    brisane::engine::run_content_process_if_asked();
     if let Err(error) = run() {
         eprintln!("brisane: {error}");
         std::process::exit(1);

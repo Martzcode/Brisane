@@ -99,6 +99,8 @@ struct ServoTab {
     pending_load: Option<Url>,
 }
 
+/// How often to check that the processes of the pages are alive.
+const CRASH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// How long the menu waits for the selected text, in case the page is busy.
 const SELECTION_DELAY: Duration = Duration::from_millis(300);
 /// Passwords must not end up in a menu, nor in a search engine.
@@ -187,6 +189,8 @@ struct Delegate {
     select: RefCell<Option<OpenSelect>>,
     select_closed_early: Cell<bool>,
     menu: Rc<RefCell<Option<OpenMenu>>>,
+    /// The process of the page is gone.
+    crashed: Cell<bool>,
     /// Set when the tab shows the source of a page.
     source: RefCell<Option<PageSource>>,
     dialog: RefCell<Option<(SimpleDialog, Rc<Dialog>)>>,
@@ -203,6 +207,7 @@ impl Delegate {
             select: RefCell::default(),
             select_closed_early: Cell::default(),
             menu: Rc::default(),
+            crashed: Cell::default(),
             source: RefCell::default(),
             dialog: RefCell::default(),
             dialog_count: Cell::default(),
@@ -324,6 +329,11 @@ impl WebViewDelegate for Delegate {
         }
     }
 
+    fn notify_crashed(&self, _webview: WebView, reason: String, _backtrace: Option<String>) {
+        eprintln!("brisane: a page crashed: {reason}");
+        self.crashed.set(true);
+    }
+
     fn notify_closed(&self, webview: WebView) {
         self.shared.closed.borrow_mut().push(webview.id());
     }
@@ -386,6 +396,17 @@ fn security_of(url: &Url, bad_certificates: &HashSet<String>) -> Security {
         "about" => Security::Local,
         "http" if is_loopback => Security::Local,
         _ => Security::NotEncrypted,
+    }
+}
+
+/// Servo runs this same program again for each isolated site, with these arguments. Has to be
+/// called first thing: does not return in such a process.
+pub fn run_content_process_if_asked() {
+    let mut arguments = std::env::args().skip(1);
+    if arguments.next().as_deref() == Some("--content-process") {
+        let token = arguments.next().unwrap_or_default();
+        servo::run_content_process(token);
+        std::process::exit(0);
     }
 }
 
@@ -661,6 +682,9 @@ fn to_servo_event(event: InputEvent) -> servo::InputEvent {
 /// [`WebEngine`] backed by Servo, rendering offscreen with the software renderer.
 pub struct ServoEngine {
     servo: Servo,
+    /// Each site runs in its own process.
+    isolated: bool,
+    last_check: Instant,
     http_cache: Option<HttpCacheFiles>,
     wake: Arc<WakeState>,
     shared: Rc<Shared>,
@@ -685,6 +709,46 @@ impl ServoEngine {
     fn leave_dialog(&mut self) {
         if self.dialog().is_some() {
             self.answer_dialog(DialogAnswer::Cancelled, true);
+        }
+    }
+
+    /// Servo cannot load anything else in the place of a page that crashed: start over with a blank
+    /// one in the same tab.
+    fn replace_crashed_tabs(&mut self) {
+        // Servo only notices that a process is gone when it has something to tell it.
+        if self.isolated && self.last_check.elapsed() > CRASH_CHECK_INTERVAL {
+            self.last_check = Instant::now();
+            for tab in &self.tabs {
+                // Does nothing while the page loads: a process that ends before that goes unnoticed
+                // until the user does something with the tab.
+                tab.webview.evaluate_javascript("0", |_| {});
+            }
+        }
+        for index in 0..self.tabs.len() {
+            let tab = &self.tabs[index];
+            if !tab.delegate.crashed.get() {
+                continue;
+            }
+            let url = tab.webview.url().map(|url| url.to_string());
+            let delegate = Rc::new(Delegate::new(self.shared.clone()));
+            let context = self.shared.rendering_context.clone();
+            let webview = WebViewBuilder::new(&self.servo, context)
+                .hidpi_scale_factor(tab.webview.hidpi_scale_factor())
+                .delegate(delegate.clone())
+                .build();
+            if index == self.active {
+                webview.show();
+            } else {
+                webview.hide();
+                webview.set_focused(false);
+            }
+            let tab = &mut self.tabs[index];
+            tab.webview = webview;
+            tab.delegate = delegate;
+            tab.ready = false;
+            tab.pending_load = None;
+            let site = url.unwrap_or_default();
+            self.request(EngineRequest::Report(format!("This page crashed: {site}")));
         }
     }
 
@@ -890,6 +954,7 @@ impl ServoEngine {
                 }
             }
         }
+        self.replace_crashed_tabs();
         for (webview, delegate) in self.shared.opened.take() {
             self.insert_tab(webview, delegate, true);
         }
@@ -967,7 +1032,15 @@ impl ServoEngine {
             preferences.network_http_disk_cache = path.to_owned();
             preferences.network_http_disk_cache_size = HTTP_CACHE_SIZE;
         }
+        // Trial switch, to compare both modes with the same program.
+        let isolated = std::env::var_os("BRISANE_ISOLATION").is_some();
+        let options = servo::Opts {
+            multiprocess: isolated,
+            hard_fail: false,
+            ..servo::Opts::default()
+        };
         let servo = ServoBuilder::default()
+            .opts(options)
             .preferences(preferences)
             .event_loop_waker(Box::new(EventLoopWaker(wake.clone())))
             .build();
@@ -996,6 +1069,8 @@ impl ServoEngine {
 
         Ok(Self {
             servo,
+            isolated,
+            last_check: Instant::now(),
             http_cache,
             wake,
             shared,
@@ -1021,6 +1096,11 @@ impl Drop for ServoEngine {
         // Servo only writes its cache when asked to.
         if self.http_cache.is_some() {
             self.servo.network_manager().store_http_cache_to_disk();
+        }
+        // Servo waits for every process to end, forever if one of them crashed or is busy. They
+        // end by themselves when the main one does.
+        if self.isolated {
+            std::mem::forget(self.servo.clone());
         }
     }
 }

@@ -18,7 +18,7 @@ pub use cursor::Cursor;
 pub use dialog::{Dialog, DialogAnswer, DialogKind};
 pub use input::{InputEvent, Key, Modifiers, MouseButton, Point};
 pub use select::{SelectItem, SelectMenu, SelectOption};
-pub use servo_adapter::ServoEngine;
+pub use servo_adapter::{ServoEngine, run_content_process_if_asked};
 
 use std::fmt;
 use std::rc::Rc;
