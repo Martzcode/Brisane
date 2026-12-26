@@ -58,6 +58,8 @@ fn serve_page() -> String {
                 }
                 let page = if buf[..read].starts_with(b"GET /input ") {
                     INPUT_PAGE
+                } else if buf[..read].starts_with(b"GET /fonts ") {
+                    FONT_PAGE
                 } else if buf[..read].starts_with(b"GET /dialogs ") {
                     DIALOG_PAGE
                 } else {
@@ -134,6 +136,11 @@ fn check_cursor(engine: &mut ServoEngine, x: f32, y: f32, cursor: Cursor) {
         e.cursor() == cursor
     });
 }
+
+/// Sites wait for this answer before drawing in a canvas.
+const FONT_PAGE: &str = r#"<!DOCTYPE html><title>fonts</title><script>
+document.fonts.load("10px sans-serif").then(() => document.title = "fonts ready");
+</script>"#;
 
 /// The page runs each step in turn, and puts the answers in its title.
 const DIALOG_PAGE: &str = r#"<!DOCTYPE html><title>dialogs</title><script>
@@ -400,4 +407,7 @@ fn loads_and_renders_a_local_page() {
     wait_for_title(&mut engine, "input");
     check_tabs(&mut engine, &url);
     check_dialogs(&mut engine, &url);
+
+    engine.load_url(&format!("{url}fonts")).expect("load_url");
+    wait_for_title(&mut engine, "fonts ready");
 }

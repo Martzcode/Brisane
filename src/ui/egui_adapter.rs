@@ -544,6 +544,29 @@ mod tests {
             output.shapes.iter().filter(is_circle).count()
         }
 
+        /// Middle of the first piece of text containing `text`.
+        fn position_of(&mut self, text: &str) -> egui::Pos2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = self.ctx.run_ui(input, |ui| self.app.show(ui));
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(shape) if shape.galley.text().contains(text) => {
+                        Some(shape.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .expect("text on screen")
+        }
+
         /// All the text currently on screen.
         fn text(&mut self) -> String {
             let input = egui::RawInput::default();
@@ -819,6 +842,13 @@ mod tests {
         let text = harness.text();
         assert!(text.contains("Block further messages"), "{text}");
         assert!(!text.contains("Cancel"), "{text}");
+
+        let checkbox = harness.position_of("Block further messages");
+        harness.click(checkbox.x, checkbox.y);
+        assert_eq!(harness.log.borrow().answer, None);
+        harness.press(egui::Key::Enter);
+        let accepted = DialogAnswer::Accepted(String::new());
+        assert_eq!(harness.log.borrow().answer, Some((accepted, true)));
     }
 
     #[test]

@@ -622,7 +622,12 @@ impl ServoEngine {
             .map_err(|e| EngineError::Backend(format!("{e:?}")))?;
 
         let wake = Arc::new(WakeState::default());
-        let mut preferences = Preferences::default();
+        let mut preferences = Preferences {
+            // Sites wait for `document.fonts.load()` before drawing text or codes in a canvas, such
+            // as the login QR code of Facebook. Servo has it, but does not enable it yet.
+            dom_fontface_enabled: true,
+            ..Preferences::default()
+        };
         if let Some(path) = http_cache
             .as_ref()
             .and_then(|cache| cache.database.to_str())
