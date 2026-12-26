@@ -25,6 +25,7 @@ Powered by the [Servo](https://servo.org/) engine and [egui](https://github.com/
 
 ## Features
 
+- Clear warnings for unencrypted pages and invalid certificates
 - Tabs, with the usual shortcuts and protection against unwanted popups
 - Page rendering with Servo, a modern engine written in Rust
 - Mouse, wheel and keyboard input, including international keyboard layouts
@@ -49,7 +50,6 @@ macOS packages are paused for now. You can still [build Brisane from source](#bu
 ## Roadmap
 
 - [ ] Page dialogs and context menus
-- [ ] Clear warnings for insecure pages and certificate errors
 - [ ] Process isolation and sandboxing of web content
 - [ ] Search from the address bar
 

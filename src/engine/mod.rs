@@ -17,6 +17,19 @@ pub use servo_adapter::ServoEngine;
 use std::fmt;
 use std::rc::Rc;
 
+/// How far the connection to the current page can be trusted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Security {
+    /// Nothing went through the network: blank page, or server on this machine.
+    #[default]
+    Local,
+    Encrypted,
+    /// Anyone on the network can read or change the page.
+    NotEncrypted,
+    /// The identity of the site could not be verified, even if the user chose to continue.
+    InvalidCertificate,
+}
+
 /// Navigation state of the current page, as reported by the engine.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PageState {
@@ -25,6 +38,7 @@ pub struct PageState {
     pub loading: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    pub security: Security,
 }
 
 /// Identifies a tab for as long as the engine runs. Ids are never reused.
