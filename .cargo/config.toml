@@ -1,0 +1,4 @@
+[env]
+# Servo styles pages on threads with a 512 KB stack. Some real sites overflow it in debug builds,
+# which kills the whole browser. The extra memory is reserved, but only used when needed.
+SERVO_STYLE_THREAD_STACK_SIZE_KB = "4096"
