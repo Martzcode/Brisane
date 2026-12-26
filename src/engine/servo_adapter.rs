@@ -9,21 +9,21 @@ use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use servo::{
-    Code, ContextMenuAction, CreateNewWebViewRequest, DeviceIntRect, DeviceIntSize, DevicePoint,
-    EmbedderControl, EmbedderControlId, KeyState, KeyboardEvent, LoadStatus, Location,
-    MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NamedKey,
-    NavigationRequest, Preferences, RenderingContext, SelectElement, SelectElementOption,
-    SelectElementOptionOrOptgroup, Servo, ServoBuilder, SimpleDialog, SoftwareRenderingContext,
-    WebView, WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint, WheelDelta, WheelEvent,
-    WheelMode,
+    Code, ContextMenuAction, ContextMenuElementInformationFlags, CreateNewWebViewRequest,
+    DeviceIntRect, DeviceIntSize, DevicePoint, EmbedderControl, EmbedderControlId, KeyState,
+    KeyboardEvent, LoadStatus, Location, MouseButtonAction, MouseButtonEvent,
+    MouseLeftViewportEvent, MouseMoveEvent, NamedKey, NavigationRequest, Preferences,
+    RenderingContext, SelectElement, SelectElementOption, SelectElementOptionOrOptgroup, Servo,
+    ServoBuilder, SimpleDialog, SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate,
+    WebViewId, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
 use url::{Host, Url};
 
 use super::http_cache::HttpCacheFiles;
 use super::{
-    ContextMenu, ContextMenuItem, Cursor, Dialog, DialogAnswer, DialogKind, EngineError, Frame,
-    InputEvent, Key, Modifiers, MouseButton, PageState, Point, Security, SelectItem, SelectMenu,
-    SelectOption, Tab, TabId, Waker, WebEngine, validate_url,
+    ContextAction, ContextMenu, ContextMenuItem, ContextTarget, Cursor, Dialog, DialogAnswer,
+    DialogKind, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, PageState, Point,
+    Security, SelectItem, SelectMenu, SelectOption, Tab, TabId, Waker, WebEngine, validate_url,
 };
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
@@ -298,36 +298,50 @@ fn is_navigation_allowed(url: &str) -> bool {
 
 fn to_context_menu(menu: &servo::ContextMenu, webview: &WebView) -> ContextMenu {
     let position = menu.position();
+    let flags = menu.element_info().flags;
+    let target = ContextTarget {
+        link: flags.contains(ContextMenuElementInformationFlags::Link),
+        image: flags.contains(ContextMenuElementInformationFlags::Image),
+        editable: flags.contains(ContextMenuElementInformationFlags::EditableText),
+        selection: flags.contains(ContextMenuElementInformationFlags::Selection),
+    };
+    let is_enabled = |action| match action {
+        // Servo always enables these.
+        ContextAction::Back => webview.can_go_back(),
+        ContextAction::Forward => webview.can_go_forward(),
+        _ => menu.items().iter().any(|item| {
+            matches!(item, servo::ContextMenuItem::Item { action: candidate, enabled: true, .. }
+                if *candidate == to_servo_action(action))
+        }),
+    };
+    let to_item = |action| ContextMenuItem {
+        action,
+        enabled: is_enabled(action),
+    };
     ContextMenu {
         x: position.min.x,
         y: position.min.y,
-        items: menu
-            .items()
-            .iter()
-            .enumerate()
-            .map(|(id, item)| match item {
-                servo::ContextMenuItem::Item {
-                    label,
-                    action,
-                    enabled,
-                } => {
-                    // Servo does not know about tabs, and always enables the history actions.
-                    let (label, enabled) = match action {
-                        ContextMenuAction::OpenLinkInNewWebView => ("Open Link in New Tab", true),
-                        ContextMenuAction::OpenImageInNewView => ("Open Image in New Tab", true),
-                        ContextMenuAction::GoBack => ("Back", webview.can_go_back()),
-                        ContextMenuAction::GoForward => ("Forward", webview.can_go_forward()),
-                        _ => (label.as_str(), *enabled),
-                    };
-                    ContextMenuItem::Action {
-                        id,
-                        label: label.to_owned(),
-                        enabled,
-                    }
-                }
-                servo::ContextMenuItem::Separator => ContextMenuItem::Separator,
-            })
+        groups: target
+            .actions()
+            .into_iter()
+            .map(|group| group.into_iter().map(to_item).collect())
             .collect(),
+    }
+}
+
+fn to_servo_action(action: ContextAction) -> ContextMenuAction {
+    match action {
+        ContextAction::OpenLink => ContextMenuAction::OpenLinkInNewWebView,
+        ContextAction::CopyLink => ContextMenuAction::CopyLink,
+        ContextAction::OpenImage => ContextMenuAction::OpenImageInNewView,
+        ContextAction::CopyImageLink => ContextMenuAction::CopyImageLink,
+        ContextAction::Cut => ContextMenuAction::Cut,
+        ContextAction::Copy => ContextMenuAction::Copy,
+        ContextAction::Paste => ContextMenuAction::Paste,
+        ContextAction::SelectAll => ContextMenuAction::SelectAll,
+        ContextAction::Back => ContextMenuAction::GoBack,
+        ContextAction::Forward => ContextMenuAction::GoForward,
+        ContextAction::Reload => ContextMenuAction::Reload,
     }
 }
 
@@ -919,19 +933,15 @@ impl WebEngine for ServoEngine {
         menu.as_ref().map(|(_, description)| description.clone())
     }
 
-    fn close_context_menu(&mut self, chosen: Option<usize>) {
+    fn close_context_menu(&mut self, chosen: Option<ContextAction>) {
         let Some((menu, _)) = self.active().delegate.menu.take() else {
             return;
         };
-        let action = match chosen.and_then(|id| menu.items().get(id)) {
-            Some(servo::ContextMenuItem::Item { action, .. }) => Some(*action),
-            _ => None,
-        };
-        match action {
+        match chosen {
             Some(action) => {
                 // Some actions open a tab, which takes a recent action of the user.
                 self.shared.last_action.set(Some(Instant::now()));
-                menu.select(action);
+                menu.select(to_servo_action(action));
             }
             None => menu.dismiss(),
         }

@@ -153,6 +153,32 @@ impl BrowserApp {
         }
     }
 
+    /// Consumes the shortcuts, so that the page does not receive them.
+    fn navigation_shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Key, Modifiers};
+        let (back, forward) = if cfg!(target_os = "macos") {
+            (
+                (Modifiers::COMMAND, Key::OpenBracket),
+                (Modifiers::COMMAND, Key::CloseBracket),
+            )
+        } else {
+            (
+                (Modifiers::ALT, Key::ArrowLeft),
+                (Modifiers::ALT, Key::ArrowRight),
+            )
+        };
+        let pressed = |modifiers, key| ctx.input_mut(|input| input.consume_key(modifiers, key));
+        if pressed(back.0, back.1) {
+            self.engine.go_back();
+        }
+        if pressed(forward.0, forward.1) {
+            self.engine.go_forward();
+        }
+        if pressed(Modifiers::COMMAND, Key::R) || pressed(Modifiers::NONE, Key::F5) {
+            self.engine.reload();
+        }
+    }
+
     fn tab_strip(&mut self, ui: &mut egui::Ui) {
         let tabs = self.engine.tabs();
         let active = self.engine.active_tab();
@@ -195,6 +221,7 @@ impl BrowserApp {
         } else {
             self.engine.poll();
         }
+        self.navigation_shortcuts(ui.ctx());
         self.tab_strip(ui);
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::CentralPanel::default()
@@ -278,7 +305,9 @@ impl BrowserApp {
         match self.menu_popup.insert(popup).show(ctx, page, scale) {
             None => return,
             Some(MenuOutcome::Dismissed) => self.engine.close_context_menu(None),
-            Some(MenuOutcome::Chosen(id)) => self.engine.close_context_menu(Some(id)),
+            Some(MenuOutcome::Chosen(action)) => {
+                self.engine.close_context_menu(Some(action));
+            }
         }
         self.menu_popup = None;
     }
@@ -344,7 +373,10 @@ impl BrowserApp {
         let events = ui.input(|i| {
             let mut events = i.events.clone();
             if list_open || dialog_open {
-                events.retain(is_release);
+                events.retain(|event| {
+                    let popup = self.menu_popup.as_ref();
+                    is_release(event) || popup.is_some_and(|popup| popup.is_reopening(event))
+                });
             }
             self.input
                 .translate(&events, rect, scale, had_focus && window_focused)
@@ -414,8 +446,9 @@ mod tests {
 
     use super::*;
     use crate::engine::{
-        ContextMenu, ContextMenuItem, Cursor, Dialog, DialogAnswer, DialogKind, EngineError, Frame,
-        InputEvent, Key, PageState, SelectItem, SelectMenu, SelectOption, Tab, Waker,
+        ContextAction, ContextMenu, ContextMenuItem, Cursor, Dialog, DialogAnswer, DialogKind,
+        EngineError, Frame, InputEvent, Key, PageState, SelectItem, SelectMenu, SelectOption, Tab,
+        Waker,
     };
 
     #[derive(Default)]
@@ -432,7 +465,8 @@ mod tests {
         select_menu: Option<Rc<SelectMenu>>,
         closed_with: Option<Option<Vec<usize>>>,
         menu: Option<Rc<ContextMenu>>,
-        menu_choice: Option<Option<usize>>,
+        menu_choice: Option<Option<ContextAction>>,
+        navigation: Vec<&'static str>,
         dialog: Option<Rc<Dialog>>,
         answer: Option<(DialogAnswer, bool)>,
         loading: bool,
@@ -493,9 +527,15 @@ mod tests {
             self.0.borrow_mut().loaded.push(url.to_owned());
             Ok(())
         }
-        fn reload(&mut self) {}
-        fn go_back(&mut self) {}
-        fn go_forward(&mut self) {}
+        fn reload(&mut self) {
+            self.0.borrow_mut().navigation.push("reload");
+        }
+        fn go_back(&mut self) {
+            self.0.borrow_mut().navigation.push("back");
+        }
+        fn go_forward(&mut self) {
+            self.0.borrow_mut().navigation.push("forward");
+        }
         fn resize(&mut self, _width: u32, _height: u32) {}
         fn set_scale_factor(&mut self, _scale: f32) {}
         fn set_focused(&mut self, focused: bool) {
@@ -529,7 +569,7 @@ mod tests {
         fn context_menu(&self) -> Option<Rc<ContextMenu>> {
             self.0.borrow().menu.clone()
         }
-        fn close_context_menu(&mut self, chosen: Option<usize>) {
+        fn close_context_menu(&mut self, chosen: Option<ContextAction>) {
             let mut log = self.0.borrow_mut();
             log.menu = None;
             log.menu_choice = Some(chosen);
@@ -817,24 +857,24 @@ mod tests {
         }
     }
 
-    /// Opens a menu with action 0 (disabled), a separator and actions 2 and 3.
+    /// Opens a menu with a group for a link, then the history with a disabled action.
     fn open_menu() -> Harness {
         let mut harness = Harness::new();
         harness.click(700.0, 500.0);
-        let action = |id, label: &str, enabled| ContextMenuItem::Action {
-            id,
-            label: label.to_owned(),
-            enabled,
-        };
+        let item = |action, enabled| ContextMenuItem { action, enabled };
         harness.log.borrow_mut().input.clear();
         harness.log.borrow_mut().menu = Some(Rc::new(ContextMenu {
             x: 100,
             y: 100,
-            items: vec![
-                action(0, "Back", false),
-                ContextMenuItem::Separator,
-                action(2, "Copy link", true),
-                action(3, "Open link", true),
+            groups: vec![
+                vec![
+                    item(ContextAction::OpenLink, true),
+                    item(ContextAction::CopyLink, true),
+                ],
+                vec![
+                    item(ContextAction::Back, false),
+                    item(ContextAction::Reload, true),
+                ],
             ],
         }));
         for _ in 0..3 {
@@ -846,10 +886,11 @@ mod tests {
     #[test]
     fn the_context_menu_is_driven_with_the_mouse() {
         let mut harness = open_menu();
-        let position = harness.position_of("Open link");
+        let position = harness.position_of("Copy link address");
         harness.log.borrow_mut().lost_focus = false;
         harness.click(position.x, position.y);
-        assert_eq!(harness.log.borrow().menu_choice, Some(Some(3)));
+        let chosen = Some(Some(ContextAction::CopyLink));
+        assert_eq!(harness.log.borrow().menu_choice, chosen);
         // The element has to stay focused for actions such as pasting.
         assert!(!harness.log.borrow().lost_focus);
         assert!(harness.log.borrow().input.is_empty());
@@ -860,19 +901,65 @@ mod tests {
         assert_eq!(harness.log.borrow().menu_choice, None);
         harness.click(700.0, 500.0);
         assert_eq!(harness.log.borrow().menu_choice, Some(None));
+        assert!(harness.log.borrow().input.is_empty());
+    }
+
+    #[test]
+    fn a_right_click_elsewhere_moves_the_context_menu() {
+        let mut harness = open_menu();
+        harness.frame(vec![egui::Event::PointerButton {
+            pos: egui::pos2(700.0, 500.0),
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let log = harness.log.borrow();
+        assert_eq!(log.menu_choice, Some(None));
+        assert!(
+            matches!(log.input[..], [InputEvent::MouseButton { .. }]),
+            "{:?}",
+            log.input
+        );
     }
 
     #[test]
     fn the_context_menu_is_driven_with_the_keyboard() {
         let mut harness = open_menu();
-        harness.press(egui::Key::ArrowDown);
+        for _ in 0..3 {
+            harness.press(egui::Key::ArrowDown);
+        }
         harness.press(egui::Key::Enter);
-        assert_eq!(harness.log.borrow().menu_choice, Some(Some(2)));
+        // The disabled action is skipped.
+        let chosen = Some(Some(ContextAction::Reload));
+        assert_eq!(harness.log.borrow().menu_choice, chosen);
 
         let mut harness = open_menu();
         harness.press(egui::Key::Escape);
         assert_eq!(harness.log.borrow().menu_choice, Some(None));
         assert_eq!(harness.log.borrow_mut().take_pressed_keys(), []);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn history_shortcuts_work_wherever_the_focus_is() {
+        let mut harness = Harness::new();
+        for y in [500.0, TOOLBAR] {
+            harness.click(700.0, y);
+            harness.log.borrow_mut().input.clear();
+            harness.press_with(egui::Key::ArrowLeft, egui::Modifiers::ALT);
+            harness.press_with(egui::Key::ArrowRight, egui::Modifiers::ALT);
+            harness.press_with(egui::Key::R, egui::Modifiers::COMMAND);
+            harness.press(egui::Key::F5);
+            let navigation = std::mem::take(&mut harness.log.borrow_mut().navigation);
+            assert_eq!(navigation, ["back", "forward", "reload", "reload"]);
+            let pressed = harness.log.borrow_mut().take_pressed_keys();
+            assert!(
+                pressed
+                    .iter()
+                    .all(|key| matches!(key, Key::Alt | Key::Control)),
+                "{pressed:?}"
+            );
+        }
     }
 
     fn open_dialog(kind: DialogKind, repeated: bool) -> Harness {

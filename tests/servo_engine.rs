@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use brisane::engine::{
-    ContextMenu, ContextMenuItem, Cursor, DialogAnswer, DialogKind, EngineError, Frame, InputEvent,
+    ContextAction, ContextMenu, Cursor, DialogAnswer, DialogKind, EngineError, Frame, InputEvent,
     Key, Modifiers, MouseButton, Point, SelectItem, ServoEngine, WebEngine,
 };
 
@@ -267,24 +267,27 @@ fn check_context_menu(engine: &mut ServoEngine) {
         wait_until(engine, "the menu", |e| e.context_menu().is_some());
         engine.context_menu().expect("menu")
     };
-    let find = |menu: &ContextMenu, text: &str| {
-        menu.items.iter().find_map(|item| match item {
-            ContextMenuItem::Action { id, label, .. } if label.contains(text) => Some(*id),
-            _ => None,
-        })
+    let enabled = |menu: &ContextMenu| -> Vec<ContextAction> {
+        let items = menu.groups.iter().flatten();
+        items
+            .filter(|item| item.enabled)
+            .map(|item| item.action)
+            .collect()
     };
 
     let menu = open(engine, 700.0, 500.0);
-    assert!(find(&menu, "Reload").is_some(), "{:?}", menu.items);
-    assert!(find(&menu, "Link").is_none(), "{:?}", menu.items);
+    let actions = enabled(&menu);
+    assert!(actions.contains(&ContextAction::Back), "{menu:?}");
+    assert!(actions.contains(&ContextAction::Reload), "{menu:?}");
+    assert!(!actions.contains(&ContextAction::Forward), "{menu:?}");
     engine.close_context_menu(None);
     assert!(engine.context_menu().is_none());
 
     let menu = open(engine, 20.0, 220.0);
-    let open_link =
-        find(&menu, "Open Link in New Tab").unwrap_or_else(|| panic!("{:?}", menu.items));
+    let expected = [ContextAction::OpenLink, ContextAction::CopyLink];
+    assert_eq!(enabled(&menu), expected);
     let first = engine.active_tab();
-    engine.close_context_menu(Some(open_link));
+    engine.close_context_menu(Some(ContextAction::OpenLink));
     wait_until(engine, "the tab of the menu", |e| e.tabs().len() > 1);
     let opened = engine.active_tab();
     assert_ne!(opened, first);

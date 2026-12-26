@@ -4,22 +4,23 @@ use std::rc::Rc;
 
 use eframe::egui;
 
-use crate::engine::{ContextMenu, ContextMenuItem};
+use crate::engine::{ContextAction, ContextMenu, ContextMenuItem};
 
-const WIDTH: f32 = 220.0;
+const WIDTH: f32 = 260.0;
 
 /// How the user left the menu.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum MenuOutcome {
     Dismissed,
-    Chosen(usize),
+    Chosen(ContextAction),
 }
 
 /// Interaction state of the menu being displayed.
 pub(super) struct MenuPopup {
     menu: Rc<ContextMenu>,
-    /// Index of the item reached with the arrow keys.
+    /// Item reached with the arrow keys, counting from the first group.
     highlighted: Option<usize>,
+    rect: egui::Rect,
 }
 
 impl MenuPopup {
@@ -27,11 +28,21 @@ impl MenuPopup {
         Self {
             menu,
             highlighted: None,
+            rect: egui::Rect::NOTHING,
         }
     }
 
     pub fn is_for(&self, menu: &Rc<ContextMenu>) -> bool {
         Rc::ptr_eq(&self.menu, menu)
+    }
+
+    /// A right click elsewhere moves the menu there, so the page has to receive it.
+    pub fn is_reopening(&self, event: &egui::Event) -> bool {
+        matches!(event, egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            ..
+        } if !self.rect.contains(*pos))
     }
 
     /// Displays the menu inside `page`, the page area in points. Returns something once the user is
@@ -56,32 +67,44 @@ impl MenuPopup {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_width(WIDTH.min(page.width()));
                     ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
-                        for (index, item) in self.menu.items.iter().enumerate() {
-                            let ContextMenuItem::Action { id, label, enabled } = item else {
-                                ui.separator();
-                                continue;
-                            };
-                            let highlighted = self.highlighted == Some(index);
-                            let button =
-                                egui::Button::selectable(highlighted, label.as_str()).truncate();
-                            if ui.add_enabled(*enabled, button).clicked() {
-                                chosen = Some(*id);
-                            }
-                        }
+                        chosen = self.groups(ui);
                     });
                 });
             });
+        self.rect = area.response.rect;
 
-        if let Some(id) = chosen {
-            return Some(MenuOutcome::Chosen(id));
+        if let Some(action) = chosen {
+            return Some(MenuOutcome::Chosen(action));
         }
         let pressed_outside = ctx.input(|i| {
             i.events.iter().any(|event| {
                 matches!(event, egui::Event::PointerButton { pos, pressed: true, .. }
-                    if !area.response.rect.contains(*pos))
+                    if !self.rect.contains(*pos))
             })
         });
         pressed_outside.then_some(MenuOutcome::Dismissed)
+    }
+
+    fn groups(&self, ui: &mut egui::Ui) -> Option<ContextAction> {
+        let mut chosen = None;
+        let mut index = 0;
+        for (number, group) in self.menu.groups.iter().enumerate() {
+            if number > 0 {
+                ui.separator();
+            }
+            for item in group {
+                let highlighted = self.highlighted == Some(index);
+                let mut button = egui::Button::selectable(highlighted, label(item.action));
+                if let Some(shortcut) = shortcut(item.action) {
+                    button = button.shortcut_text(shortcut);
+                }
+                if ui.add_enabled(item.enabled, button).clicked() {
+                    chosen = Some(item.action);
+                }
+                index += 1;
+            }
+        }
+        chosen
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) -> Option<MenuOutcome> {
@@ -93,9 +116,8 @@ impl MenuPopup {
                 i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Tab),
             )
         });
-        let items = &self.menu.items;
-        let usable =
-            |index: &usize| matches!(items[*index], ContextMenuItem::Action { enabled: true, .. });
+        let items: Vec<ContextMenuItem> = self.menu.groups.iter().flatten().copied().collect();
+        let usable = |index: &usize| items[*index].enabled;
         if down {
             let first = self.highlighted.map_or(0, |index| index + 1);
             self.highlighted = (first..items.len()).find(usable).or(self.highlighted);
@@ -104,11 +126,43 @@ impl MenuPopup {
             self.highlighted = (0..end).rev().find(usable).or(self.highlighted);
         }
         if enter && let Some(index) = self.highlighted {
-            let ContextMenuItem::Action { id, .. } = &items[index] else {
-                return None;
-            };
-            return Some(MenuOutcome::Chosen(*id));
+            return Some(MenuOutcome::Chosen(items[index].action));
         }
         escape.then_some(MenuOutcome::Dismissed)
     }
+}
+
+/// Same wording as the other browsers.
+fn label(action: ContextAction) -> &'static str {
+    match action {
+        ContextAction::OpenLink => "Open link in new tab",
+        ContextAction::CopyLink => "Copy link address",
+        ContextAction::OpenImage => "Open image in new tab",
+        ContextAction::CopyImageLink => "Copy image address",
+        ContextAction::Cut => "Cut",
+        ContextAction::Copy => "Copy",
+        ContextAction::Paste => "Paste",
+        ContextAction::SelectAll => "Select all",
+        ContextAction::Back => "Back",
+        ContextAction::Forward => "Forward",
+        ContextAction::Reload => "Reload",
+    }
+}
+
+fn shortcut(action: ContextAction) -> Option<&'static str> {
+    let (mac, other) = match action {
+        ContextAction::Cut => ("Cmd+X", "Ctrl+X"),
+        ContextAction::Copy => ("Cmd+C", "Ctrl+C"),
+        ContextAction::Paste => ("Cmd+V", "Ctrl+V"),
+        ContextAction::SelectAll => ("Cmd+A", "Ctrl+A"),
+        ContextAction::Back => ("Cmd+[", "Alt+Left"),
+        ContextAction::Forward => ("Cmd+]", "Alt+Right"),
+        ContextAction::Reload => ("Cmd+R", "Ctrl+R"),
+        _ => return None,
+    };
+    Some(if cfg!(target_os = "macos") {
+        mac
+    } else {
+        other
+    })
 }

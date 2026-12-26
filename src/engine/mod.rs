@@ -12,7 +12,7 @@ mod input;
 mod select;
 mod servo_adapter;
 
-pub use context_menu::{ContextMenu, ContextMenuItem};
+pub use context_menu::{ContextAction, ContextMenu, ContextMenuItem, ContextTarget};
 pub use cursor::Cursor;
 pub use dialog::{Dialog, DialogAnswer, DialogKind};
 pub use input::{InputEvent, Key, Modifiers, MouseButton, Point};
@@ -140,8 +140,8 @@ pub trait WebEngine {
     /// The menu opened by a right click on the page, if any. The same `Rc` is returned for as long
     /// as it stays open.
     fn context_menu(&self) -> Option<Rc<ContextMenu>>;
-    /// Closes the menu with the id of the chosen action, or `None` if there is none.
-    fn close_context_menu(&mut self, chosen: Option<usize>);
+    /// Closes the menu and runs the chosen action, if any.
+    fn close_context_menu(&mut self, chosen: Option<ContextAction>);
     /// The message box opened by the page, if any. The same `Rc` is returned for as long as it
     /// stays open. The page is suspended until [`WebEngine::answer_dialog`] is called.
     fn dialog(&self) -> Option<Rc<Dialog>>;
