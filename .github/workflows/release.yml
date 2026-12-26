@@ -1,6 +1,6 @@
 name: Release
 
-# Builds the installers (deb, rpm, exe, msix, dmg) and publishes them as a
+# Builds the installers (deb, rpm, exe, msix) and publishes them as a
 # GitHub release on every push or merge to main.
 on:
   push:
@@ -170,40 +170,43 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  macos:
-    needs: version
-    runs-on: macos-latest
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.version.outputs.sha }}
-      - name: Set version
-        shell: bash
-        run: bash .github/scripts/set-version.sh "${{ needs.version.outputs.version }}"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install build tools
-        run: brew install cmake pkg-config
-      - name: Build
-        run: cargo build --release --locked
-      - name: Package dmg
-        run: |
-          mkdir -p dmg-root/Brisane.app/Contents/MacOS dist
-          cp target/release/brisane dmg-root/Brisane.app/Contents/MacOS/brisane
-          sed "s/@VERSION@/$VERSION/g" .github/packaging/Info.plist > dmg-root/Brisane.app/Contents/Info.plist
-          ln -s /Applications dmg-root/Applications
-          hdiutil create -volname Brisane -srcfolder dmg-root -ov -format UDZO \
-            "dist/brisane-$VERSION-$(uname -m).dmg"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos
-          path: dist/*
-          if-no-files-found: error
+  # Disabled for now: GitHub often has no macOS runner available, which blocks the whole
+  # release. To enable it again, uncomment this job and add it to `needs` in the release job.
+  # macos:
+  #   needs: version
+  #   runs-on: macos-latest
+  #   env:
+  #     VERSION: ${{ needs.version.outputs.version }}
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #       with:
+  #         ref: ${{ needs.version.outputs.sha }}
+  #     - name: Set version
+  #       shell: bash
+  #       run: bash .github/scripts/set-version.sh "${{ needs.version.outputs.version }}"
+  #     - uses: dtolnay/rust-toolchain@stable
+  #     - uses: Swatinem/rust-cache@v2
+  #     - name: Install build tools
+  #       run: brew install cmake pkg-config
+  #     - name: Build
+  #       run: cargo build --release --locked
+  #     - name: Package dmg
+  #       run: |
+  #         mkdir -p dmg-root/Brisane.app/Contents/MacOS dist
+  #         cp target/release/brisane dmg-root/Brisane.app/Contents/MacOS/brisane
+  #         sed "s/@VERSION@/$VERSION/g" .github/packaging/Info.plist > dmg-root/Brisane.app/Contents/Info.plist
+  #         ln -s /Applications dmg-root/Applications
+  #         hdiutil create -volname Brisane -srcfolder dmg-root -ov -format UDZO \
+  #           "dist/brisane-$VERSION-$(uname -m).dmg"
+  #     - uses: actions/upload-artifact@v4
+  #       with:
+  #         name: macos
+  #         path: dist/*
+  #         if-no-files-found: error
 
   release:
-    needs: [version, linux, windows, macos]
+    # Add `macos` here when the job above is enabled again.
+    needs: [version, linux, windows]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
