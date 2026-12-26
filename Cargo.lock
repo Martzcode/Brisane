@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "brisane"
-version = "2026.12.10"
+version = "2026.12.11"
 dependencies = [
  "dpi",
  "eframe",
