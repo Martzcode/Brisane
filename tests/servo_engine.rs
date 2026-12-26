@@ -8,8 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use brisane::engine::{
-    ContextAction, ContextMenu, Cursor, DialogAnswer, DialogKind, EngineError, Frame, InputEvent,
-    Key, Modifiers, MouseButton, Point, SelectItem, ServoEngine, WebEngine,
+    ContextAction, ContextMenu, ContextMenuItem, Cursor, DialogAnswer, DialogKind, EngineError,
+    Frame, InputEvent, Key, Modifiers, MouseButton, Point, SelectItem, ServoEngine, WebEngine,
 };
 
 const TITLE: &str = "Brisane test page";
@@ -21,6 +21,7 @@ const INPUT_PAGE: &str = r#"<!DOCTYPE html><html><head><title>input</title></hea
 <input id="field" style="position:absolute;left:0;top:0;width:200px;height:40px">
 <a href="file:///etc/passwd" style="position:absolute;left:0;top:50px;width:200px;height:40px">file</a>
 <a href="/" style="position:absolute;left:0;top:100px;width:200px;height:40px">home</a>
+<img src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" style="position:absolute;left:250px;top:0;width:40px;height:40px">
 <a target="_blank" onclick="window.open('/')" href="/" style="position:absolute;left:0;top:200px;width:200px;height:40px">tab</a>
 <select id="list" style="position:absolute;left:0;top:150px;width:200px;height:40px">
 <option>first</option><optgroup label="group"><option disabled>second</option><option>third</option></optgroup>
@@ -282,6 +283,30 @@ fn check_context_menu(engine: &mut ServoEngine) {
     assert!(!actions.contains(&ContextAction::Forward), "{menu:?}");
     engine.close_context_menu(None);
     assert!(engine.context_menu().is_none());
+
+    let groups = |menu: &ContextMenu| -> Vec<Vec<ContextAction>> {
+        let actions = |group: &Vec<ContextMenuItem>| group.iter().map(|item| item.action).collect();
+        menu.groups.iter().map(actions).collect()
+    };
+    let field = open(engine, 100.0, 40.0);
+    assert_eq!(
+        groups(&field),
+        [
+            vec![
+                ContextAction::Cut,
+                ContextAction::Copy,
+                ContextAction::Paste
+            ],
+            vec![ContextAction::SelectAll]
+        ]
+    );
+    assert!(enabled(&field).contains(&ContextAction::Paste));
+    engine.close_context_menu(None);
+
+    let image = open(engine, 540.0, 40.0);
+    let expected = [ContextAction::OpenImage, ContextAction::CopyImageLink];
+    assert_eq!(groups(&image), [expected]);
+    engine.close_context_menu(None);
 
     let menu = open(engine, 20.0, 220.0);
     let expected = [ContextAction::OpenLink, ContextAction::CopyLink];
