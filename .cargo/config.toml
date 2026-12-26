@@ -1,4 +1,5 @@
 [env]
-# Servo styles pages on threads with a 512 KB stack. Some real sites overflow it in debug builds,
-# which kills the whole browser. The extra memory is reserved, but only used when needed.
-SERVO_STYLE_THREAD_STACK_SIZE_KB = "4096"
+# Servo lays out pages recursively, on threads with a 512 KB stack: a page with 400 nested elements
+# overflows it, which kills the whole browser. The memory is only reserved, and used by the pages
+# that need it. Beyond 3000 levels, the script thread overflows too, and its stack is fixed by Servo.
+SERVO_STYLE_THREAD_STACK_SIZE_KB = "65536"
