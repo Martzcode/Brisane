@@ -8,8 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use brisane::engine::{
-    Cursor, DialogAnswer, DialogKind, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton,
-    Point, SelectItem, ServoEngine, WebEngine,
+    ContextAction, ContextMenu, ContextMenuItem, Cursor, DialogAnswer, DialogKind, EngineError,
+    Frame, InputEvent, Key, Modifiers, MouseButton, Point, SelectItem, ServoEngine, WebEngine,
 };
 
 const TITLE: &str = "Brisane test page";
@@ -21,6 +21,7 @@ const INPUT_PAGE: &str = r#"<!DOCTYPE html><html><head><title>input</title></hea
 <input id="field" style="position:absolute;left:0;top:0;width:200px;height:40px">
 <a href="file:///etc/passwd" style="position:absolute;left:0;top:50px;width:200px;height:40px">file</a>
 <a href="/" style="position:absolute;left:0;top:100px;width:200px;height:40px">home</a>
+<img src="data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" style="position:absolute;left:250px;top:0;width:40px;height:40px">
 <a target="_blank" onclick="window.open('/')" href="/" style="position:absolute;left:0;top:200px;width:200px;height:40px">tab</a>
 <select id="list" style="position:absolute;left:0;top:150px;width:200px;height:40px">
 <option>first</option><optgroup label="group"><option disabled>second</option><option>third</option></optgroup>
@@ -65,6 +66,12 @@ fn serve_page() -> String {
                 } else {
                     PAGE
                 };
+                let deep = format!("<!DOCTYPE html><title>deep</title>{}", "<div>".repeat(1000));
+                let page = if buf[..read].starts_with(b"GET /deep ") {
+                    &deep
+                } else {
+                    page
+                };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
                      Connection: close\r\n\r\n{page}",
@@ -104,11 +111,15 @@ fn wait_for_title(engine: &mut ServoEngine, title: &str) {
 }
 
 fn click(engine: &mut ServoEngine, x: f32, y: f32) {
+    click_with(engine, MouseButton::Left, x, y);
+}
+
+fn click_with(engine: &mut ServoEngine, button: MouseButton, x: f32, y: f32) {
     let position = Point { x, y };
     engine.send_input(InputEvent::MouseMoved(position));
     for pressed in [true, false] {
         engine.send_input(InputEvent::MouseButton {
-            button: MouseButton::Left,
+            button,
             pressed,
             position,
         });
@@ -248,6 +259,73 @@ fn check_tabs(engine: &mut ServoEngine, root: &str) {
     engine.close_tab(last);
     assert_eq!(engine.tabs().len(), 1);
     assert_ne!(engine.active_tab(), last);
+}
+
+/// Right clicks on a link of `INPUT_PAGE`, then on an empty area.
+fn check_context_menu(engine: &mut ServoEngine) {
+    let open = |engine: &mut ServoEngine, x, y| {
+        click_with(engine, MouseButton::Right, x, y);
+        wait_until(engine, "the menu", |e| e.context_menu().is_some());
+        engine.context_menu().expect("menu")
+    };
+    let enabled = |menu: &ContextMenu| -> Vec<ContextAction> {
+        let items = menu.groups.iter().flatten();
+        items
+            .filter(|item| item.enabled)
+            .map(|item| item.action)
+            .collect()
+    };
+
+    let menu = open(engine, 700.0, 500.0);
+    let actions = enabled(&menu);
+    assert!(actions.contains(&ContextAction::Back), "{menu:?}");
+    assert!(actions.contains(&ContextAction::Reload), "{menu:?}");
+    assert!(!actions.contains(&ContextAction::Forward), "{menu:?}");
+    engine.close_context_menu(None);
+    assert!(engine.context_menu().is_none());
+
+    let groups = |menu: &ContextMenu| -> Vec<Vec<ContextAction>> {
+        let actions = |group: &Vec<ContextMenuItem>| group.iter().map(|item| item.action).collect();
+        menu.groups.iter().map(actions).collect()
+    };
+    let field = open(engine, 100.0, 40.0);
+    assert_eq!(
+        groups(&field),
+        [
+            vec![
+                ContextAction::Cut,
+                ContextAction::Copy,
+                ContextAction::Paste
+            ],
+            vec![ContextAction::SelectAll]
+        ]
+    );
+    assert!(enabled(&field).contains(&ContextAction::Paste));
+    engine.close_context_menu(None);
+
+    let image = open(engine, 540.0, 40.0);
+    // Its address holds the image itself: there is nothing to download.
+    let expected = [ContextAction::OpenImage, ContextAction::CopyImageLink];
+    assert_eq!(enabled(&image), expected);
+    engine.close_context_menu(None);
+
+    let menu = open(engine, 20.0, 220.0);
+    let expected = [
+        ContextAction::OpenLink,
+        ContextAction::OpenLinkInWindow,
+        ContextAction::OpenLinkInPrivateWindow,
+        ContextAction::SaveLink,
+        ContextAction::CopyLink,
+    ];
+    assert_eq!(enabled(&menu), expected);
+    let first = engine.active_tab();
+    engine.close_context_menu(Some(ContextAction::OpenLink));
+    wait_until(engine, "the tab of the menu", |e| e.tabs().len() > 1);
+    let opened = engine.active_tab();
+    assert_ne!(opened, first);
+    wait_for_title(engine, TITLE);
+    engine.close_tab(opened);
+    assert_eq!(engine.active_tab(), first);
 }
 
 /// Opens the list of `INPUT_PAGE`, dismisses it, then opens it again to choose an option.
@@ -405,9 +483,14 @@ fn loads_and_renders_a_local_page() {
 
     engine.load_url(&format!("{url}input")).expect("load_url");
     wait_for_title(&mut engine, "input");
+    check_context_menu(&mut engine);
     check_tabs(&mut engine, &url);
     check_dialogs(&mut engine, &url);
 
     engine.load_url(&format!("{url}fonts")).expect("load_url");
     wait_for_title(&mut engine, "fonts ready");
+
+    // Used to overflow a stack, which kills the whole process.
+    engine.load_url(&format!("{url}deep")).expect("load_url");
+    wait_for_title(&mut engine, "deep");
 }

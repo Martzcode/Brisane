@@ -3,6 +3,13 @@
 use std::env;
 use std::path::PathBuf;
 
+/// Where files saved by the user go.
+pub fn downloads_dir() -> Option<PathBuf> {
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let home = PathBuf::from(env::var_os(home)?);
+    home.is_absolute().then(|| home.join("Downloads"))
+}
+
 /// Directory for data that can be deleted at any time. `None` if the system does not tell where the
 /// profile of the user is.
 pub fn cache_dir() -> Option<PathBuf> {

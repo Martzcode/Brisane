@@ -1,20 +1,25 @@
 //! egui implementation of [`BrowserUi`]. Only this module and its `egui_*` siblings use
 //! egui types.
 
+use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use super::egui_context_menu::{MenuOutcome, MenuPopup};
 use super::egui_dialog::DialogBox;
 use super::egui_input::{InputTranslator, to_cursor_icon};
 use super::egui_select::{SelectOutcome, SelectPopup};
 use super::egui_tabs::{self, TabAction};
 use super::{BrowserUi, UiError, normalize_address};
-use crate::engine::{Security, TabId, WebEngine};
+use crate::engine::{ContextAction, EngineRequest, Security, TabId, WebEngine};
+use crate::{downloads, launch, storage};
 
 /// The engine asks for a repaint when it needs one. This is only a safety net.
 const IDLE_INTERVAL: Duration = Duration::from_millis(250);
+const NOTICE_DURATION: Duration = Duration::from_secs(6);
 /// Time given to the engine in each frame while a page loads. Leaves enough of the usual 16 ms to
 /// draw the interface.
 const LOADING_BUDGET: Duration = Duration::from_millis(8);
@@ -31,18 +36,27 @@ fn icon_button(icon: &str) -> egui::Button<'_> {
 
 /// [`BrowserUi`] backed by egui, running in a native window.
 #[derive(Default)]
-pub struct EguiUi;
+pub struct EguiUi {
+    /// Tells the window apart from the others. The engine is the one keeping it private.
+    pub private: bool,
+}
 
 impl BrowserUi for EguiUi {
     fn run(self: Box<Self>, engine: Box<dyn WebEngine>) -> Result<(), UiError> {
         eframe::run_native(
-            "Brisane",
+            if self.private {
+                "Brisane (private)"
+            } else {
+                "Brisane"
+            },
             eframe::NativeOptions::default(),
             Box::new(move |cc| {
                 let ctx = cc.egui_ctx.clone();
                 let mut engine = engine;
                 engine.set_waker(Arc::new(move || ctx.request_repaint()));
-                Ok(Box::new(BrowserApp::new(engine)))
+                let mut app = BrowserApp::new(engine);
+                app.private = self.private;
+                Ok(Box::new(app))
             }),
         )
         .map_err(|e| UiError(e.to_string()))
@@ -60,10 +74,16 @@ struct BrowserApp {
     /// The address bar just got the focus and its content is still to be selected.
     select_address: bool,
     select_popup: Option<SelectPopup>,
+    menu_popup: Option<MenuPopup>,
     dialog: Option<DialogBox>,
     /// Tab the state above belongs to.
     tab: TabId,
     focus_address: bool,
+    private: bool,
+    downloads: Option<PathBuf>,
+    open_window: fn(&launch::Options) -> io::Result<()>,
+    /// Message about something that was just done, and when it appeared.
+    notice: Option<(String, Instant)>,
 }
 
 impl BrowserApp {
@@ -71,6 +91,10 @@ impl BrowserApp {
         Self {
             tab: engine.active_tab(),
             focus_address: false,
+            private: false,
+            downloads: storage::downloads_dir(),
+            open_window: launch::open_window,
+            notice: None,
             engine,
             address: String::new(),
             error: None,
@@ -80,6 +104,7 @@ impl BrowserApp {
             focus_page: false,
             select_address: false,
             select_popup: None,
+            menu_popup: None,
             dialog: None,
         }
     }
@@ -103,6 +128,10 @@ impl BrowserApp {
                 self.engine.reload();
             }
 
+            if self.private {
+                ui.label(egui::RichText::new("Private").strong())
+                    .on_hover_text("Nothing from this window is kept once it is closed.");
+            }
             security_badge(ui, state.security);
 
             let response = ui.add_sized(
@@ -150,6 +179,112 @@ impl BrowserApp {
         }
     }
 
+    fn launch(&mut self, options: &launch::Options) {
+        if let Err(error) = (self.open_window)(options) {
+            self.notify(format!("Could not open a window: {error}"));
+        }
+    }
+
+    fn notify(&mut self, message: String) {
+        self.notice = Some((message, Instant::now()));
+    }
+
+    fn handle_requests(&mut self, ctx: &egui::Context) {
+        while let Some(request) = self.engine.take_request() {
+            match request {
+                EngineRequest::OpenWindow { url, private } => self.launch(&launch::Options {
+                    private,
+                    url: Some(url),
+                }),
+                EngineRequest::Save { name, content } => {
+                    let result = match &self.downloads {
+                        Some(directory) => downloads::save(directory, &name, &content),
+                        None => Err(io::ErrorKind::NotFound.into()),
+                    };
+                    self.notify(match result {
+                        Ok(path) => format!("Saved to {}", path.display()),
+                        Err(error) => format!("Could not save the file: {error}"),
+                    });
+                }
+                EngineRequest::CopyImage(image) => {
+                    ctx.copy_image(egui::ColorImage::from_rgba_unmultiplied(
+                        [image.width as usize, image.height as usize],
+                        &image.rgba,
+                    ));
+                    self.notify("Image copied".to_owned());
+                }
+                EngineRequest::Report(message) => self.notify(message),
+            }
+        }
+    }
+
+    /// Drawn over the page rather than above it, which would move its content.
+    fn show_notice(&mut self, ctx: &egui::Context, page: egui::Rect) {
+        let Some((message, since)) = &self.notice else {
+            return;
+        };
+        let elapsed = since.elapsed();
+        if elapsed > NOTICE_DURATION {
+            self.notice = None;
+            return;
+        }
+        egui::Area::new(egui::Id::unique("notice"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(page.left_bottom() + egui::vec2(8.0, -8.0))
+            .constrain_to(page)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width((page.width() - 40.0).max(80.0));
+                    ui.add(egui::Label::new(message).truncate());
+                });
+            });
+        ctx.request_repaint_after(NOTICE_DURATION - elapsed);
+    }
+
+    /// Consumes the shortcuts, so that the page does not receive them.
+    fn navigation_shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Key, Modifiers};
+        let (back, forward) = if cfg!(target_os = "macos") {
+            (
+                (Modifiers::COMMAND, Key::OpenBracket),
+                (Modifiers::COMMAND, Key::CloseBracket),
+            )
+        } else {
+            (
+                (Modifiers::ALT, Key::ArrowLeft),
+                (Modifiers::ALT, Key::ArrowRight),
+            )
+        };
+        let pressed = |modifiers, key| ctx.input_mut(|input| input.consume_key(modifiers, key));
+        // Those with Shift come first: egui ignores extra Shift keys when matching.
+        let shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        for (modifiers, private) in [(shift, true), (Modifiers::COMMAND, false)] {
+            if pressed(modifiers, Key::N) {
+                self.launch(&launch::Options { private, url: None });
+            }
+        }
+        for (modifiers, key, action) in [
+            (shift, Key::S, ContextAction::Screenshot),
+            (Modifiers::COMMAND, Key::S, ContextAction::SavePage),
+            (Modifiers::COMMAND, Key::U, ContextAction::ViewSource),
+        ] {
+            if pressed(modifiers, key) {
+                self.engine.run_page_action(action);
+            }
+        }
+        if pressed(back.0, back.1) {
+            self.engine.go_back();
+        }
+        if pressed(forward.0, forward.1) {
+            self.engine.go_forward();
+        }
+        if pressed(Modifiers::COMMAND, Key::R) || pressed(Modifiers::NONE, Key::F5) {
+            self.engine.reload();
+        }
+    }
+
     fn tab_strip(&mut self, ui: &mut egui::Ui) {
         let tabs = self.engine.tabs();
         let active = self.engine.active_tab();
@@ -177,6 +312,7 @@ impl BrowserApp {
             self.address = displayed_address(url);
             self.error = None;
             self.select_popup = None;
+            self.menu_popup = None;
             self.dialog = None;
             self.texture = None;
             self.focus_page = !self.focus_address;
@@ -191,6 +327,8 @@ impl BrowserApp {
         } else {
             self.engine.poll();
         }
+        self.handle_requests(ui.ctx());
+        self.navigation_shortcuts(ui.ctx());
         self.tab_strip(ui);
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::CentralPanel::default()
@@ -241,7 +379,9 @@ impl BrowserApp {
                 .image(texture.id(), area, uv, egui::Color32::WHITE);
         }
         self.show_select_popup(ui.ctx(), rect, scale);
+        self.show_context_menu(ui.ctx(), rect, scale);
         self.show_dialog(ui.ctx(), rect);
+        self.show_notice(ui.ctx(), rect);
     }
 
     fn show_dialog(&mut self, ctx: &egui::Context, page: egui::Rect) {
@@ -259,6 +399,25 @@ impl BrowserApp {
             self.dialog = None;
             self.focus_page = true;
         }
+    }
+
+    fn show_context_menu(&mut self, ctx: &egui::Context, page: egui::Rect, scale: f32) {
+        let Some(menu) = self.engine.context_menu() else {
+            self.menu_popup = None;
+            return;
+        };
+        let popup = match self.menu_popup.take() {
+            Some(popup) if popup.is_for(&menu) => popup,
+            _ => MenuPopup::new(menu),
+        };
+        match self.menu_popup.insert(popup).show(ctx, page, scale) {
+            None => return,
+            Some(MenuOutcome::Dismissed) => self.engine.close_context_menu(None),
+            Some(MenuOutcome::Chosen(action)) => {
+                self.engine.close_context_menu(Some(action));
+            }
+        }
+        self.menu_popup = None;
     }
 
     fn show_select_popup(&mut self, ctx: &egui::Context, page: egui::Rect, scale: f32) {
@@ -288,10 +447,10 @@ impl BrowserApp {
         // Read before any focus change below, so that the Enter key that validated the address
         // bar is not also typed into the page.
         let had_focus = response.has_focus();
-        // An open list takes over the input. It is drawn over the page, so egui takes the focus
-        // away from the page when an option is clicked. Keep it: Servo closes the list and ignores
-        // the choice as soon as the element loses the focus.
-        let list_open = self.select_popup.is_some();
+        // An open list or menu takes over the input. It is drawn over the page, so egui takes the
+        // focus away from the page when an option is clicked. Keep it: Servo closes the list and
+        // ignores the choice as soon as the element loses the focus.
+        let list_open = self.select_popup.is_some() || self.menu_popup.is_some();
         let dialog_open = self.dialog.is_some();
         let pressed_on_page = ui.input(|i| {
             i.events.iter().any(|event| {
@@ -322,7 +481,10 @@ impl BrowserApp {
         let events = ui.input(|i| {
             let mut events = i.events.clone();
             if list_open || dialog_open {
-                events.retain(is_release);
+                events.retain(|event| {
+                    let popup = self.menu_popup.as_ref();
+                    is_release(event) || popup.is_some_and(|popup| popup.is_reopening(event))
+                });
             }
             self.input
                 .translate(&events, rect, scale, had_focus && window_focused)
@@ -392,8 +554,9 @@ mod tests {
 
     use super::*;
     use crate::engine::{
-        Cursor, Dialog, DialogAnswer, DialogKind, EngineError, Frame, InputEvent, Key, PageState,
-        SelectItem, SelectMenu, SelectOption, Tab, Waker,
+        ContextAction, ContextMenu, ContextMenuItem, Cursor, Dialog, DialogAnswer, DialogKind,
+        EngineError, Frame, InputEvent, Key, PageState, SelectItem, SelectMenu, SelectOption, Tab,
+        Waker,
     };
 
     #[derive(Default)]
@@ -409,6 +572,11 @@ mod tests {
         input: Vec<InputEvent>,
         select_menu: Option<Rc<SelectMenu>>,
         closed_with: Option<Option<Vec<usize>>>,
+        menu: Option<Rc<ContextMenu>>,
+        menu_choice: Option<Option<ContextAction>>,
+        navigation: Vec<&'static str>,
+        actions: Vec<ContextAction>,
+        requests: Vec<EngineRequest>,
         dialog: Option<Rc<Dialog>>,
         answer: Option<(DialogAnswer, bool)>,
         loading: bool,
@@ -469,9 +637,15 @@ mod tests {
             self.0.borrow_mut().loaded.push(url.to_owned());
             Ok(())
         }
-        fn reload(&mut self) {}
-        fn go_back(&mut self) {}
-        fn go_forward(&mut self) {}
+        fn reload(&mut self) {
+            self.0.borrow_mut().navigation.push("reload");
+        }
+        fn go_back(&mut self) {
+            self.0.borrow_mut().navigation.push("back");
+        }
+        fn go_forward(&mut self) {
+            self.0.borrow_mut().navigation.push("forward");
+        }
         fn resize(&mut self, _width: u32, _height: u32) {}
         fn set_scale_factor(&mut self, _scale: f32) {}
         fn set_focused(&mut self, focused: bool) {
@@ -501,6 +675,20 @@ mod tests {
             let mut log = self.0.borrow_mut();
             log.select_menu = None;
             log.closed_with = Some(chosen);
+        }
+        fn context_menu(&self) -> Option<Rc<ContextMenu>> {
+            self.0.borrow().menu.clone()
+        }
+        fn close_context_menu(&mut self, chosen: Option<ContextAction>) {
+            let mut log = self.0.borrow_mut();
+            log.menu = None;
+            log.menu_choice = Some(chosen);
+        }
+        fn run_page_action(&mut self, action: ContextAction) {
+            self.0.borrow_mut().actions.push(action);
+        }
+        fn take_request(&mut self) -> Option<EngineRequest> {
+            self.0.borrow_mut().requests.pop()
         }
         fn dialog(&self) -> Option<Rc<Dialog>> {
             self.0.borrow().dialog.clone()
@@ -785,6 +973,112 @@ mod tests {
         }
     }
 
+    /// Opens a menu with a group for a link, then the history with a disabled action.
+    fn open_menu() -> Harness {
+        let mut harness = Harness::new();
+        harness.click(700.0, 500.0);
+        let item = |action, enabled| ContextMenuItem { action, enabled };
+        harness.log.borrow_mut().input.clear();
+        harness.log.borrow_mut().menu = Some(Rc::new(ContextMenu {
+            x: 100,
+            y: 100,
+            groups: vec![
+                vec![
+                    item(ContextAction::OpenLink, true),
+                    item(ContextAction::CopyLink, true),
+                ],
+                vec![
+                    item(ContextAction::Back, false),
+                    item(ContextAction::Reload, true),
+                ],
+            ],
+            selection: None,
+        }));
+        for _ in 0..3 {
+            harness.frame(vec![]);
+        }
+        harness
+    }
+
+    #[test]
+    fn the_context_menu_is_driven_with_the_mouse() {
+        let mut harness = open_menu();
+        let position = harness.position_of("Copy link address");
+        harness.log.borrow_mut().lost_focus = false;
+        harness.click(position.x, position.y);
+        let chosen = Some(Some(ContextAction::CopyLink));
+        assert_eq!(harness.log.borrow().menu_choice, chosen);
+        // The element has to stay focused for actions such as pasting.
+        assert!(!harness.log.borrow().lost_focus);
+        assert!(harness.log.borrow().input.is_empty());
+
+        let mut harness = open_menu();
+        let position = harness.position_of("Back");
+        harness.click(position.x, position.y);
+        assert_eq!(harness.log.borrow().menu_choice, None);
+        harness.click(700.0, 500.0);
+        assert_eq!(harness.log.borrow().menu_choice, Some(None));
+        assert!(harness.log.borrow().input.is_empty());
+    }
+
+    #[test]
+    fn a_right_click_elsewhere_moves_the_context_menu() {
+        let mut harness = open_menu();
+        harness.frame(vec![egui::Event::PointerButton {
+            pos: egui::pos2(700.0, 500.0),
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let log = harness.log.borrow();
+        assert_eq!(log.menu_choice, Some(None));
+        assert!(
+            matches!(log.input[..], [InputEvent::MouseButton { .. }]),
+            "{:?}",
+            log.input
+        );
+    }
+
+    #[test]
+    fn the_context_menu_is_driven_with_the_keyboard() {
+        let mut harness = open_menu();
+        for _ in 0..3 {
+            harness.press(egui::Key::ArrowDown);
+        }
+        harness.press(egui::Key::Enter);
+        // The disabled action is skipped.
+        let chosen = Some(Some(ContextAction::Reload));
+        assert_eq!(harness.log.borrow().menu_choice, chosen);
+
+        let mut harness = open_menu();
+        harness.press(egui::Key::Escape);
+        assert_eq!(harness.log.borrow().menu_choice, Some(None));
+        assert_eq!(harness.log.borrow_mut().take_pressed_keys(), []);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn history_shortcuts_work_wherever_the_focus_is() {
+        let mut harness = Harness::new();
+        for y in [500.0, TOOLBAR] {
+            harness.click(700.0, y);
+            harness.log.borrow_mut().input.clear();
+            harness.press_with(egui::Key::ArrowLeft, egui::Modifiers::ALT);
+            harness.press_with(egui::Key::ArrowRight, egui::Modifiers::ALT);
+            harness.press_with(egui::Key::R, egui::Modifiers::COMMAND);
+            harness.press(egui::Key::F5);
+            let navigation = std::mem::take(&mut harness.log.borrow_mut().navigation);
+            assert_eq!(navigation, ["back", "forward", "reload", "reload"]);
+            let pressed = harness.log.borrow_mut().take_pressed_keys();
+            assert!(
+                pressed
+                    .iter()
+                    .all(|key| matches!(key, Key::Alt | Key::Control)),
+                "{pressed:?}"
+            );
+        }
+    }
+
     fn open_dialog(kind: DialogKind, repeated: bool) -> Harness {
         let mut harness = Harness::new();
         harness.click(700.0, 500.0);
@@ -857,6 +1151,58 @@ mod tests {
         let idle = harness.circles();
         harness.log.borrow_mut().loading = true;
         assert!(harness.circles() > idle);
+    }
+
+    #[test]
+    fn page_actions_have_shortcuts() {
+        let mut harness = Harness::new();
+        harness.click(700.0, 500.0);
+        harness.log.borrow_mut().input.clear();
+        let shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        harness.press_with(egui::Key::S, egui::Modifiers::COMMAND);
+        harness.press_with(egui::Key::S, shift);
+        harness.press_with(egui::Key::U, egui::Modifiers::COMMAND);
+        assert_eq!(
+            harness.log.borrow().actions,
+            [
+                ContextAction::SavePage,
+                ContextAction::Screenshot,
+                ContextAction::ViewSource
+            ]
+        );
+    }
+
+    #[test]
+    fn requests_of_the_engine_are_handled() {
+        let directory = std::env::temp_dir().join(format!("brisane-ui-{}", std::process::id()));
+        let mut harness = Harness::new();
+        harness.app.downloads = Some(directory.clone());
+        let save = EngineRequest::Save {
+            name: "page.html".to_owned(),
+            content: b"content".to_vec(),
+        };
+        harness.log.borrow_mut().requests.push(save);
+        harness.frame(vec![]);
+        let saved = std::fs::read(directory.join("page.html")).expect("saved file");
+        assert_eq!(saved, b"content");
+        std::fs::remove_dir_all(directory).expect("clean up");
+        assert!(harness.text().contains("Saved to"));
+
+        harness.app.open_window = |options| {
+            assert!(options.private);
+            assert_eq!(options.url.as_deref(), Some("https://example.com/"));
+            Err(io::Error::other("refused"))
+        };
+        harness
+            .log
+            .borrow_mut()
+            .requests
+            .push(EngineRequest::OpenWindow {
+                url: "https://example.com/".to_owned(),
+                private: true,
+            });
+        harness.frame(vec![]);
+        assert!(harness.text().contains("refused"));
     }
 
     #[test]

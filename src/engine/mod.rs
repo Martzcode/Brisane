@@ -4,13 +4,16 @@
 //! a concrete engine (Servo or any other) may appear in this module, so that the engine can
 //! be replaced by writing a new adapter.
 
+mod context_menu;
 mod cursor;
 mod dialog;
 mod http_cache;
 mod input;
 mod select;
 mod servo_adapter;
+mod servo_fetch;
 
+pub use context_menu::{ContextAction, ContextMenu, ContextMenuItem, ContextTarget};
 pub use cursor::Cursor;
 pub use dialog::{Dialog, DialogAnswer, DialogKind};
 pub use input::{InputEvent, Key, Modifiers, MouseButton, Point};
@@ -56,6 +59,23 @@ pub struct Tab {
     pub url: Option<String>,
     pub title: Option<String>,
     pub loading: bool,
+}
+
+/// Something the engine cannot do by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineRequest {
+    OpenWindow {
+        url: String,
+        private: bool,
+    },
+    /// Save a file. The name is only a suggestion, and comes from the web.
+    Save {
+        name: String,
+        content: Vec<u8>,
+    },
+    CopyImage(Frame),
+    /// Tell the user that something they asked for failed.
+    Report(String),
 }
 
 /// Called by the engine, from any thread, when it has something to process.
@@ -135,6 +155,15 @@ pub trait WebEngine {
     /// Closes the drop-down list with the ids of the chosen options, or `None` to leave the
     /// selection as it was.
     fn close_select_menu(&mut self, chosen: Option<Vec<usize>>);
+    /// The menu opened by a right click on the page, if any. The same `Rc` is returned for as long
+    /// as it stays open.
+    fn context_menu(&self) -> Option<Rc<ContextMenu>>;
+    /// Closes the menu and runs the chosen action, if any.
+    fn close_context_menu(&mut self, chosen: Option<ContextAction>);
+    /// Runs an action about the whole page, as if chosen in the menu. The others are ignored.
+    fn run_page_action(&mut self, action: ContextAction);
+    /// Oldest request that was not handled yet. To be called after polling, until there is none.
+    fn take_request(&mut self) -> Option<EngineRequest>;
     /// The message box opened by the page, if any. The same `Rc` is returned for as long as it
     /// stays open. The page is suspended until [`WebEngine::answer_dialog`] is called.
     fn dialog(&self) -> Option<Rc<Dialog>>;
