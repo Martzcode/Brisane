@@ -30,7 +30,9 @@ Powered by the [Servo](https://servo.org/) engine and [egui](https://github.com/
 - Page rendering with Servo, a modern engine written in Rust
 - Mouse, wheel and keyboard input, including international keyboard layouts
 - Address bar, back, forward and reload
-- Text fields, drop-down lists, context menus and native cursors
+- Text fields, drop-down lists and native cursors
+- Full context menu: save pages, links and images, take screenshots, view the source, search the web for the selected text
+- Private windows, which keep nothing on disk
 - Page messages (`alert`, `confirm`, `prompt`) that cannot be mistaken for the browser's own
 - Disk cache, for faster repeat visits
 - Copy, cut and paste (pasting is not available on Linux yet)
@@ -48,6 +50,12 @@ Download the file for your system from the [latest release](https://github.com/M
 | Fedora, openSUSE (x64) | `.rpm` | `sudo dnf install ./brisane-*.x86_64.rpm` or `sudo zypper install ./brisane-*.x86_64.rpm` |
 
 macOS packages are paused for now. You can still [build Brisane from source](#building-from-source) on a Mac.
+
+## Command line
+
+```sh
+brisane [--private] [URL]
+```
 
 ## Roadmap
 

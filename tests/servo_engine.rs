@@ -304,12 +304,19 @@ fn check_context_menu(engine: &mut ServoEngine) {
     engine.close_context_menu(None);
 
     let image = open(engine, 540.0, 40.0);
+    // Its address holds the image itself: there is nothing to download.
     let expected = [ContextAction::OpenImage, ContextAction::CopyImageLink];
-    assert_eq!(groups(&image), [expected]);
+    assert_eq!(enabled(&image), expected);
     engine.close_context_menu(None);
 
     let menu = open(engine, 20.0, 220.0);
-    let expected = [ContextAction::OpenLink, ContextAction::CopyLink];
+    let expected = [
+        ContextAction::OpenLink,
+        ContextAction::OpenLinkInWindow,
+        ContextAction::OpenLinkInPrivateWindow,
+        ContextAction::SaveLink,
+        ContextAction::CopyLink,
+    ];
     assert_eq!(enabled(&menu), expected);
     let first = engine.active_tab();
     engine.close_context_menu(Some(ContextAction::OpenLink));

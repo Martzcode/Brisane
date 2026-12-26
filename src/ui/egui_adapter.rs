@@ -1,6 +1,8 @@
 //! egui implementation of [`BrowserUi`]. Only this module and its `egui_*` siblings use
 //! egui types.
 
+use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,10 +14,12 @@ use super::egui_input::{InputTranslator, to_cursor_icon};
 use super::egui_select::{SelectOutcome, SelectPopup};
 use super::egui_tabs::{self, TabAction};
 use super::{BrowserUi, UiError, normalize_address};
-use crate::engine::{Security, TabId, WebEngine};
+use crate::engine::{ContextAction, EngineRequest, Security, TabId, WebEngine};
+use crate::{downloads, launch, storage};
 
 /// The engine asks for a repaint when it needs one. This is only a safety net.
 const IDLE_INTERVAL: Duration = Duration::from_millis(250);
+const NOTICE_DURATION: Duration = Duration::from_secs(6);
 /// Time given to the engine in each frame while a page loads. Leaves enough of the usual 16 ms to
 /// draw the interface.
 const LOADING_BUDGET: Duration = Duration::from_millis(8);
@@ -32,18 +36,27 @@ fn icon_button(icon: &str) -> egui::Button<'_> {
 
 /// [`BrowserUi`] backed by egui, running in a native window.
 #[derive(Default)]
-pub struct EguiUi;
+pub struct EguiUi {
+    /// Tells the window apart from the others. The engine is the one keeping it private.
+    pub private: bool,
+}
 
 impl BrowserUi for EguiUi {
     fn run(self: Box<Self>, engine: Box<dyn WebEngine>) -> Result<(), UiError> {
         eframe::run_native(
-            "Brisane",
+            if self.private {
+                "Brisane (private)"
+            } else {
+                "Brisane"
+            },
             eframe::NativeOptions::default(),
             Box::new(move |cc| {
                 let ctx = cc.egui_ctx.clone();
                 let mut engine = engine;
                 engine.set_waker(Arc::new(move || ctx.request_repaint()));
-                Ok(Box::new(BrowserApp::new(engine)))
+                let mut app = BrowserApp::new(engine);
+                app.private = self.private;
+                Ok(Box::new(app))
             }),
         )
         .map_err(|e| UiError(e.to_string()))
@@ -66,6 +79,11 @@ struct BrowserApp {
     /// Tab the state above belongs to.
     tab: TabId,
     focus_address: bool,
+    private: bool,
+    downloads: Option<PathBuf>,
+    open_window: fn(&launch::Options) -> io::Result<()>,
+    /// Message about something that was just done, and when it appeared.
+    notice: Option<(String, Instant)>,
 }
 
 impl BrowserApp {
@@ -73,6 +91,10 @@ impl BrowserApp {
         Self {
             tab: engine.active_tab(),
             focus_address: false,
+            private: false,
+            downloads: storage::downloads_dir(),
+            open_window: launch::open_window,
+            notice: None,
             engine,
             address: String::new(),
             error: None,
@@ -106,6 +128,10 @@ impl BrowserApp {
                 self.engine.reload();
             }
 
+            if self.private {
+                ui.label(egui::RichText::new("Private").strong())
+                    .on_hover_text("Nothing from this window is kept once it is closed.");
+            }
             security_badge(ui, state.security);
 
             let response = ui.add_sized(
@@ -153,6 +179,70 @@ impl BrowserApp {
         }
     }
 
+    fn launch(&mut self, options: &launch::Options) {
+        if let Err(error) = (self.open_window)(options) {
+            self.notify(format!("Could not open a window: {error}"));
+        }
+    }
+
+    fn notify(&mut self, message: String) {
+        self.notice = Some((message, Instant::now()));
+    }
+
+    fn handle_requests(&mut self, ctx: &egui::Context) {
+        while let Some(request) = self.engine.take_request() {
+            match request {
+                EngineRequest::OpenWindow { url, private } => self.launch(&launch::Options {
+                    private,
+                    url: Some(url),
+                }),
+                EngineRequest::Save { name, content } => {
+                    let result = match &self.downloads {
+                        Some(directory) => downloads::save(directory, &name, &content),
+                        None => Err(io::ErrorKind::NotFound.into()),
+                    };
+                    self.notify(match result {
+                        Ok(path) => format!("Saved to {}", path.display()),
+                        Err(error) => format!("Could not save the file: {error}"),
+                    });
+                }
+                EngineRequest::CopyImage(image) => {
+                    ctx.copy_image(egui::ColorImage::from_rgba_unmultiplied(
+                        [image.width as usize, image.height as usize],
+                        &image.rgba,
+                    ));
+                    self.notify("Image copied".to_owned());
+                }
+                EngineRequest::Report(message) => self.notify(message),
+            }
+        }
+    }
+
+    /// Drawn over the page rather than above it, which would move its content.
+    fn show_notice(&mut self, ctx: &egui::Context, page: egui::Rect) {
+        let Some((message, since)) = &self.notice else {
+            return;
+        };
+        let elapsed = since.elapsed();
+        if elapsed > NOTICE_DURATION {
+            self.notice = None;
+            return;
+        }
+        egui::Area::new(egui::Id::unique("notice"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(page.left_bottom() + egui::vec2(8.0, -8.0))
+            .constrain_to(page)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width((page.width() - 40.0).max(80.0));
+                    ui.add(egui::Label::new(message).truncate());
+                });
+            });
+        ctx.request_repaint_after(NOTICE_DURATION - elapsed);
+    }
+
     /// Consumes the shortcuts, so that the page does not receive them.
     fn navigation_shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
@@ -168,6 +258,22 @@ impl BrowserApp {
             )
         };
         let pressed = |modifiers, key| ctx.input_mut(|input| input.consume_key(modifiers, key));
+        // Those with Shift come first: egui ignores extra Shift keys when matching.
+        let shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        for (modifiers, private) in [(shift, true), (Modifiers::COMMAND, false)] {
+            if pressed(modifiers, Key::N) {
+                self.launch(&launch::Options { private, url: None });
+            }
+        }
+        for (modifiers, key, action) in [
+            (shift, Key::S, ContextAction::Screenshot),
+            (Modifiers::COMMAND, Key::S, ContextAction::SavePage),
+            (Modifiers::COMMAND, Key::U, ContextAction::ViewSource),
+        ] {
+            if pressed(modifiers, key) {
+                self.engine.run_page_action(action);
+            }
+        }
         if pressed(back.0, back.1) {
             self.engine.go_back();
         }
@@ -221,6 +327,7 @@ impl BrowserApp {
         } else {
             self.engine.poll();
         }
+        self.handle_requests(ui.ctx());
         self.navigation_shortcuts(ui.ctx());
         self.tab_strip(ui);
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
@@ -274,6 +381,7 @@ impl BrowserApp {
         self.show_select_popup(ui.ctx(), rect, scale);
         self.show_context_menu(ui.ctx(), rect, scale);
         self.show_dialog(ui.ctx(), rect);
+        self.show_notice(ui.ctx(), rect);
     }
 
     fn show_dialog(&mut self, ctx: &egui::Context, page: egui::Rect) {
@@ -467,6 +575,8 @@ mod tests {
         menu: Option<Rc<ContextMenu>>,
         menu_choice: Option<Option<ContextAction>>,
         navigation: Vec<&'static str>,
+        actions: Vec<ContextAction>,
+        requests: Vec<EngineRequest>,
         dialog: Option<Rc<Dialog>>,
         answer: Option<(DialogAnswer, bool)>,
         loading: bool,
@@ -573,6 +683,12 @@ mod tests {
             let mut log = self.0.borrow_mut();
             log.menu = None;
             log.menu_choice = Some(chosen);
+        }
+        fn run_page_action(&mut self, action: ContextAction) {
+            self.0.borrow_mut().actions.push(action);
+        }
+        fn take_request(&mut self) -> Option<EngineRequest> {
+            self.0.borrow_mut().requests.pop()
         }
         fn dialog(&self) -> Option<Rc<Dialog>> {
             self.0.borrow().dialog.clone()
@@ -876,6 +992,7 @@ mod tests {
                     item(ContextAction::Reload, true),
                 ],
             ],
+            selection: None,
         }));
         for _ in 0..3 {
             harness.frame(vec![]);
@@ -1034,6 +1151,58 @@ mod tests {
         let idle = harness.circles();
         harness.log.borrow_mut().loading = true;
         assert!(harness.circles() > idle);
+    }
+
+    #[test]
+    fn page_actions_have_shortcuts() {
+        let mut harness = Harness::new();
+        harness.click(700.0, 500.0);
+        harness.log.borrow_mut().input.clear();
+        let shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        harness.press_with(egui::Key::S, egui::Modifiers::COMMAND);
+        harness.press_with(egui::Key::S, shift);
+        harness.press_with(egui::Key::U, egui::Modifiers::COMMAND);
+        assert_eq!(
+            harness.log.borrow().actions,
+            [
+                ContextAction::SavePage,
+                ContextAction::Screenshot,
+                ContextAction::ViewSource
+            ]
+        );
+    }
+
+    #[test]
+    fn requests_of_the_engine_are_handled() {
+        let directory = std::env::temp_dir().join(format!("brisane-ui-{}", std::process::id()));
+        let mut harness = Harness::new();
+        harness.app.downloads = Some(directory.clone());
+        let save = EngineRequest::Save {
+            name: "page.html".to_owned(),
+            content: b"content".to_vec(),
+        };
+        harness.log.borrow_mut().requests.push(save);
+        harness.frame(vec![]);
+        let saved = std::fs::read(directory.join("page.html")).expect("saved file");
+        assert_eq!(saved, b"content");
+        std::fs::remove_dir_all(directory).expect("clean up");
+        assert!(harness.text().contains("Saved to"));
+
+        harness.app.open_window = |options| {
+            assert!(options.private);
+            assert_eq!(options.url.as_deref(), Some("https://example.com/"));
+            Err(io::Error::other("refused"))
+        };
+        harness
+            .log
+            .borrow_mut()
+            .requests
+            .push(EngineRequest::OpenWindow {
+                url: "https://example.com/".to_owned(),
+                private: true,
+            });
+        harness.frame(vec![]);
+        assert!(harness.text().contains("refused"));
     }
 
     #[test]

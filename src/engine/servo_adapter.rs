@@ -1,30 +1,35 @@
-//! Servo implementation of [`WebEngine`]. This is the only place that uses Servo types.
+//! Servo implementation of [`WebEngine`]. Only this module and its `servo_*` siblings use Servo
+//! types.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use servo::{
     Code, ContextMenuAction, ContextMenuElementInformationFlags, CreateNewWebViewRequest,
-    DeviceIntRect, DeviceIntSize, DevicePoint, EmbedderControl, EmbedderControlId, KeyState,
-    KeyboardEvent, LoadStatus, Location, MouseButtonAction, MouseButtonEvent,
+    DeviceIntRect, DeviceIntSize, DevicePoint, EmbedderControl, EmbedderControlId, JSValue,
+    KeyState, KeyboardEvent, LoadStatus, Location, MouseButtonAction, MouseButtonEvent,
     MouseLeftViewportEvent, MouseMoveEvent, NamedKey, NavigationRequest, Preferences,
     RenderingContext, SelectElement, SelectElementOption, SelectElementOptionOrOptgroup, Servo,
-    ServoBuilder, SimpleDialog, SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate,
-    WebViewId, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
+    ServoBuilder, SimpleDialog, SoftwareRenderingContext, WebResourceLoad, WebView, WebViewBuilder,
+    WebViewDelegate, WebViewId, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
 use url::{Host, Url};
 
 use super::http_cache::HttpCacheFiles;
+use super::servo_fetch::{self, Fetch, FetchKind, Fetched};
 use super::{
     ContextAction, ContextMenu, ContextMenuItem, ContextTarget, Cursor, Dialog, DialogAnswer,
-    DialogKind, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, PageState, Point,
-    Security, SelectItem, SelectMenu, SelectOption, Tab, TabId, Waker, WebEngine, validate_url,
+    DialogKind, EngineError, EngineRequest, Frame, InputEvent, Key, Modifiers, MouseButton,
+    PageState, Point, Security, SelectItem, SelectMenu, SelectOption, Tab, TabId, Waker, WebEngine,
+    validate_url,
 };
+use crate::{downloads, search};
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
 /// Files are stored uncompressed: a single site can take tens of megabytes.
@@ -94,6 +99,49 @@ struct ServoTab {
     pending_load: Option<Url>,
 }
 
+/// How long the menu waits for the selected text, in case the page is busy.
+const SELECTION_DELAY: Duration = Duration::from_millis(300);
+/// Passwords must not end up in a menu, nor in a search engine.
+const READ_SELECTION: &str = r#"(() => {
+    const field = document.activeElement;
+    if (field && field.type === "password") return "";
+    let text = String(getSelection());
+    if (!text && field && typeof field.selectionStart === "number")
+        text = field.value.slice(field.selectionStart, field.selectionEnd);
+    return text.trim().slice(0, 500);
+})()"#;
+
+struct OpenMenu {
+    menu: servo::ContextMenu,
+    webview: WebView,
+    since: Instant,
+    /// Missing until the selected text is known.
+    description: Option<Rc<ContextMenu>>,
+}
+
+impl OpenMenu {
+    fn complete(&mut self, selection: Option<String>) {
+        if self.description.is_none() {
+            let selection = selection.filter(|text| !text.is_empty());
+            let description = to_context_menu(&self.menu, &self.webview, selection);
+            self.description = Some(Rc::new(description));
+        }
+    }
+}
+
+struct PageSource {
+    url: Url,
+    content_type: String,
+    content: Vec<u8>,
+}
+
+/// What to do with a file once it is downloaded.
+enum FetchPurpose {
+    Save { title: Option<String> },
+    CopyImage,
+    ViewSource,
+}
+
 struct OpenSelect {
     element: SelectElement,
     menu: Rc<SelectMenu>,
@@ -101,6 +149,15 @@ struct OpenSelect {
 }
 
 impl ServoTab {
+    fn displayed_url(&self) -> Option<String> {
+        let url = self.webview.url()?;
+        let source = self.delegate.source.borrow();
+        Some(match &*source {
+            Some(source) if source.url == url => format!("view-source:{url}"),
+            _ => url.to_string(),
+        })
+    }
+
     fn is_loading(&self) -> bool {
         self.pending_load.is_some()
             || !matches!(
@@ -119,6 +176,7 @@ struct Shared {
     closed: RefCell<Vec<WebViewId>>,
     /// Last user action, until a page has used it to open a tab.
     last_action: Cell<Option<Instant>>,
+    requests: RefCell<VecDeque<EngineRequest>>,
     /// Origins whose certificate was refused at least once since startup.
     bad_certificates: RefCell<HashSet<String>>,
 }
@@ -128,7 +186,9 @@ struct Delegate {
     new_frame_ready: Cell<bool>,
     select: RefCell<Option<OpenSelect>>,
     select_closed_early: Cell<bool>,
-    menu: RefCell<Option<(servo::ContextMenu, Rc<ContextMenu>)>>,
+    menu: Rc<RefCell<Option<OpenMenu>>>,
+    /// Set when the tab shows the source of a page.
+    source: RefCell<Option<PageSource>>,
     dialog: RefCell<Option<(SimpleDialog, Rc<Dialog>)>>,
     /// Message boxes opened by the page since it was loaded.
     dialog_count: Cell<u32>,
@@ -142,7 +202,8 @@ impl Delegate {
             new_frame_ready: Cell::default(),
             select: RefCell::default(),
             select_closed_early: Cell::default(),
-            menu: RefCell::default(),
+            menu: Rc::default(),
+            source: RefCell::default(),
             dialog: RefCell::default(),
             dialog_count: Cell::default(),
             dialogs_blocked: Cell::default(),
@@ -151,6 +212,35 @@ impl Delegate {
 }
 
 impl Delegate {
+    fn show_menu(&self, webview: WebView, menu: servo::ContextMenu) {
+        let id = menu.id();
+        let flags = menu.element_info().flags;
+        let mut open = OpenMenu {
+            menu,
+            webview: webview.clone(),
+            since: Instant::now(),
+            description: None,
+        };
+        if !flags.contains(ContextMenuElementInformationFlags::Selection) {
+            open.complete(None);
+            self.menu.replace(Some(open));
+            return;
+        }
+        self.menu.replace(Some(open));
+        let slot = self.menu.clone();
+        webview.evaluate_javascript(READ_SELECTION, move |result| {
+            // Another menu may have been opened in the meantime.
+            if let Some(open) = &mut *slot.borrow_mut()
+                && open.menu.id() == id
+            {
+                open.complete(match result {
+                    Ok(JSValue::String(text)) => Some(text),
+                    _ => None,
+                });
+            }
+        });
+    }
+
     /// To be called when a page is loaded: each one starts with a clean record.
     fn allow_dialogs(&self) {
         self.dialog_count.set(0);
@@ -224,6 +314,16 @@ impl WebViewDelegate for Delegate {
         }
     }
 
+    fn load_web_resource(&self, _webview: WebView, load: WebResourceLoad) {
+        let source = self.source.borrow();
+        if let Some(source) = &*source
+            && load.request().is_for_main_frame
+            && *load.request().url.as_url() == source.url
+        {
+            servo_fetch::respond(load, &source.content_type, source.content.clone());
+        }
+    }
+
     fn notify_closed(&self, webview: WebView) {
         self.shared.closed.borrow_mut().push(webview.id());
     }
@@ -237,8 +337,7 @@ impl WebViewDelegate for Delegate {
         if let EmbedderControl::SimpleDialog(dialog) = control {
             self.show_dialog(&webview, dialog);
         } else if let EmbedderControl::ContextMenu(menu) = control {
-            let description = Rc::new(to_context_menu(&menu, &webview));
-            self.menu.replace(Some((menu, description)));
+            self.show_menu(webview, menu);
         } else if let EmbedderControl::SelectElement(element) = control {
             let menu = Rc::new(to_select_menu(&element));
             self.select.replace(Some(OpenSelect {
@@ -250,7 +349,7 @@ impl WebViewDelegate for Delegate {
     }
 
     fn hide_embedder_control(&self, _webview: WebView, id: EmbedderControlId) {
-        let is_menu = matches!(&*self.menu.borrow(), Some((menu, _)) if menu.id() == id);
+        let is_menu = matches!(&*self.menu.borrow(), Some(open) if open.menu.id() == id);
         if is_menu {
             self.menu.take();
         }
@@ -290,28 +389,61 @@ fn security_of(url: &Url, bad_certificates: &HashSet<String>) -> Security {
     }
 }
 
+/// Servo only exposes the encoder through files.
+fn encode_png(image: &servo::RgbaImage) -> Option<Vec<u8>> {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let number = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = format!("brisane-{}-{number}.png", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let content = image
+        .save(&path)
+        .ok()
+        .and_then(|()| std::fs::read(&path).ok());
+    let _ = std::fs::remove_file(&path);
+    content
+}
+
+fn is_web_url(url: &Url) -> bool {
+    validate_url(url.as_str()).is_ok()
+}
+
 fn is_navigation_allowed(url: &str) -> bool {
     // Blank and inline (`srcdoc`) documents carry no external content of their own.
     let without_fragment = url.split('#').next().unwrap_or_default();
     matches!(without_fragment, "about:blank" | "about:srcdoc") || validate_url(url).is_ok()
 }
 
-fn to_context_menu(menu: &servo::ContextMenu, webview: &WebView) -> ContextMenu {
+fn to_context_menu(
+    menu: &servo::ContextMenu,
+    webview: &WebView,
+    selection: Option<String>,
+) -> ContextMenu {
     let position = menu.position();
-    let flags = menu.element_info().flags;
+    let info = menu.element_info();
+    let flags = info.flags;
     let target = ContextTarget {
         link: flags.contains(ContextMenuElementInformationFlags::Link),
         image: flags.contains(ContextMenuElementInformationFlags::Image),
         editable: flags.contains(ContextMenuElementInformationFlags::EditableText),
         selection: flags.contains(ContextMenuElementInformationFlags::Selection),
+        searchable: selection.is_some(),
     };
+    let is_web = |url: Option<&Url>| url.is_some_and(is_web_url);
     let is_enabled = |action| match action {
         // Servo always enables these.
         ContextAction::Back => webview.can_go_back(),
         ContextAction::Forward => webview.can_go_forward(),
+        ContextAction::OpenLinkInWindow
+        | ContextAction::OpenLinkInPrivateWindow
+        | ContextAction::SaveLink => is_web(info.link_url.as_ref()),
+        ContextAction::SaveImage => is_web(info.image_url.as_ref()),
+        // The interface has no access to the clipboard of Linux yet.
+        ContextAction::CopyImage => is_web(info.image_url.as_ref()) && !cfg!(target_os = "linux"),
+        ContextAction::SavePage | ContextAction::ViewSource => is_web(webview.url().as_ref()),
+        ContextAction::Screenshot | ContextAction::Search => true,
         _ => menu.items().iter().any(|item| {
             matches!(item, servo::ContextMenuItem::Item { action: candidate, enabled: true, .. }
-                if *candidate == to_servo_action(action))
+                if Some(*candidate) == to_servo_action(action))
         }),
     };
     let to_item = |action| ContextMenuItem {
@@ -326,11 +458,13 @@ fn to_context_menu(menu: &servo::ContextMenu, webview: &WebView) -> ContextMenu 
             .into_iter()
             .map(|group| group.into_iter().map(to_item).collect())
             .collect(),
+        selection,
     }
 }
 
-fn to_servo_action(action: ContextAction) -> ContextMenuAction {
-    match action {
+/// `None` for the actions Servo does not have.
+fn to_servo_action(action: ContextAction) -> Option<ContextMenuAction> {
+    Some(match action {
         ContextAction::OpenLink => ContextMenuAction::OpenLinkInNewWebView,
         ContextAction::CopyLink => ContextMenuAction::CopyLink,
         ContextAction::OpenImage => ContextMenuAction::OpenImageInNewView,
@@ -342,7 +476,8 @@ fn to_servo_action(action: ContextAction) -> ContextMenuAction {
         ContextAction::Back => ContextMenuAction::GoBack,
         ContextAction::Forward => ContextMenuAction::GoForward,
         ContextAction::Reload => ContextMenuAction::Reload,
-    }
+        _ => return None,
+    })
 }
 
 fn to_select_menu(element: &SelectElement) -> SelectMenu {
@@ -533,6 +668,7 @@ pub struct ServoEngine {
     tabs: Vec<ServoTab>,
     active: usize,
     next_id: u64,
+    fetches: Vec<(Fetch, FetchPurpose)>,
     frame: Option<Frame>,
     /// Where the left button was last pressed, until that press has been replayed.
     last_press: Option<Point>,
@@ -550,6 +686,144 @@ impl ServoEngine {
         if self.dialog().is_some() {
             self.answer_dialog(DialogAnswer::Cancelled, true);
         }
+    }
+
+    fn request(&self, request: EngineRequest) {
+        self.shared.requests.borrow_mut().push_back(request);
+    }
+
+    fn fetch(&mut self, url: Url, kind: FetchKind, purpose: FetchPurpose) {
+        let context = self.shared.rendering_context.clone();
+        let fetch = Fetch::new(&self.servo, context, url, kind);
+        self.fetches.push((fetch, purpose));
+    }
+
+    fn update_fetches(&mut self) {
+        for (mut fetch, purpose) in std::mem::take(&mut self.fetches) {
+            match fetch.poll() {
+                None => self.fetches.push((fetch, purpose)),
+                Some(Some(file)) => self.use_file(fetch.url(), file, purpose),
+                Some(None) => {
+                    let action = match purpose {
+                        FetchPurpose::Save { .. } => "save",
+                        FetchPurpose::CopyImage => "copy",
+                        FetchPurpose::ViewSource => "read",
+                    };
+                    let message = format!("Could not {action} {}", fetch.url());
+                    self.request(EngineRequest::Report(message));
+                }
+            }
+        }
+    }
+
+    fn use_file(&mut self, url: &Url, file: Fetched, purpose: FetchPurpose) {
+        match purpose {
+            FetchPurpose::Save { title } => {
+                let is_page = file.content_type.starts_with("text/html");
+                let name = match title.filter(|title| is_page && !title.trim().is_empty()) {
+                    Some(title) => format!("{title}.html"),
+                    None => downloads::name_from_url(url, &file.content_type),
+                };
+                self.request(EngineRequest::Save {
+                    name,
+                    content: file.content,
+                });
+            }
+            FetchPurpose::CopyImage => self.request(EngineRequest::CopyImage(Frame {
+                width: file.width,
+                height: file.height,
+                rgba: file.content,
+            })),
+            FetchPurpose::ViewSource => {
+                let charset = file
+                    .content_type
+                    .split(';')
+                    .find_map(|part| part.trim().strip_prefix("charset="))
+                    .unwrap_or("utf-8");
+                let source = PageSource {
+                    url: url.clone(),
+                    content_type: format!("text/plain; charset={charset}"),
+                    content: file.content,
+                };
+                self.open_tab();
+                let tab = &mut self.tabs[self.active];
+                tab.delegate.source.replace(Some(source));
+                tab.pending_load = Some(url.clone());
+            }
+        }
+    }
+
+    /// Shows the menu without the selected text if the page takes too long to give it.
+    fn update_menu(&mut self) {
+        if let Some(open) = &mut *self.active().delegate.menu.borrow_mut()
+            && open.since.elapsed() > SELECTION_DELAY
+        {
+            open.complete(None);
+        }
+    }
+
+    /// Runs the actions Servo does not provide.
+    fn run_action(
+        &mut self,
+        action: ContextAction,
+        link: Option<Url>,
+        image: Option<Url>,
+        selection: Option<&str>,
+    ) {
+        let web = |url: Option<Url>| url.filter(is_web_url);
+        let page = web(self.active().webview.url());
+        let open_window = |url: Option<Url>, private| {
+            let url = web(url)?.to_string();
+            Some(EngineRequest::OpenWindow { url, private })
+        };
+        let save = |title| (FetchKind::File, FetchPurpose::Save { title });
+        let (url, (kind, purpose)) = match action {
+            ContextAction::OpenLinkInWindow | ContextAction::OpenLinkInPrivateWindow => {
+                let private = action == ContextAction::OpenLinkInPrivateWindow;
+                if let Some(request) = open_window(link, private) {
+                    self.request(request);
+                }
+                return;
+            }
+            ContextAction::Screenshot => return self.take_screenshot(),
+            ContextAction::Search => {
+                if let Some(text) = selection {
+                    let url = search::search_url(text);
+                    self.open_tab();
+                    self.tabs[self.active].pending_load = Some(url);
+                }
+                return;
+            }
+            ContextAction::SaveLink => (web(link), save(None)),
+            ContextAction::SaveImage => (web(image), save(None)),
+            ContextAction::SavePage => (page, save(self.active().webview.page_title())),
+            ContextAction::CopyImage => (web(image), (FetchKind::Pixels, FetchPurpose::CopyImage)),
+            ContextAction::ViewSource => (page, (FetchKind::File, FetchPurpose::ViewSource)),
+            _ => return,
+        };
+        if let Some(url) = url {
+            self.fetch(url, kind, purpose);
+        }
+    }
+
+    fn take_screenshot(&self) {
+        let webview = &self.active().webview;
+        let site = webview
+            .url()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_default();
+        let shared = self.shared.clone();
+        webview.take_screenshot(None, move |result| {
+            let content = result.ok().and_then(|image| encode_png(&image));
+            let request = match content {
+                Some(content) => EngineRequest::Save {
+                    name: format!("Screenshot {site}.png"),
+                    content,
+                },
+                None => EngineRequest::Report("Could not take a screenshot".to_owned()),
+            };
+            shared.requests.borrow_mut().push_back(request);
+        });
     }
 
     fn next_id(&mut self) -> TabId {
@@ -702,6 +976,7 @@ impl ServoEngine {
             opened: RefCell::default(),
             closed: RefCell::default(),
             last_action: Cell::default(),
+            requests: RefCell::default(),
             bad_certificates: RefCell::default(),
         });
         let delegate = Rc::new(Delegate::new(shared.clone()));
@@ -733,6 +1008,7 @@ impl ServoEngine {
             }],
             active: 0,
             next_id: 0,
+            fetches: Vec::new(),
             frame: None,
             last_press: None,
             left_button_down: false,
@@ -755,7 +1031,7 @@ impl WebEngine for ServoEngine {
             .iter()
             .map(|tab| Tab {
                 id: tab.id,
-                url: tab.webview.url().map(|url| url.to_string()),
+                url: tab.displayed_url(),
                 title: tab.webview.page_title(),
                 loading: tab.is_loading(),
             })
@@ -792,6 +1068,7 @@ impl WebEngine for ServoEngine {
     fn load_url(&mut self, url: &str) -> Result<(), EngineError> {
         let url = validate_url(url)?;
         self.leave_dialog();
+        self.active().delegate.source.take();
         let tab = &mut self.tabs[self.active];
         if tab.ready {
             tab.webview.load(url);
@@ -890,12 +1167,14 @@ impl WebEngine for ServoEngine {
         self.wake.clear();
         self.servo.spin_event_loop();
         self.update_tabs();
+        self.update_fetches();
+        self.update_menu();
         self.reopen_select();
     }
 
     fn state(&self) -> PageState {
         PageState {
-            url: self.active().webview.url().map(|u| u.to_string()),
+            url: self.active().displayed_url(),
             title: self.active().webview.page_title(),
             loading: self.active().is_loading(),
             can_go_back: self.active().webview.can_go_back(),
@@ -930,21 +1209,35 @@ impl WebEngine for ServoEngine {
 
     fn context_menu(&self) -> Option<Rc<ContextMenu>> {
         let menu = self.active().delegate.menu.borrow();
-        menu.as_ref().map(|(_, description)| description.clone())
+        menu.as_ref().and_then(|open| open.description.clone())
     }
 
     fn close_context_menu(&mut self, chosen: Option<ContextAction>) {
-        let Some((menu, _)) = self.active().delegate.menu.take() else {
+        let Some(open) = self.active().delegate.menu.take() else {
             return;
         };
-        match chosen {
-            Some(action) => {
-                // Some actions open a tab, which takes a recent action of the user.
-                self.shared.last_action.set(Some(Instant::now()));
-                menu.select(to_servo_action(action));
-            }
-            None => menu.dismiss(),
+        let Some(action) = chosen else {
+            open.menu.dismiss();
+            return;
+        };
+        if let Some(action) = to_servo_action(action) {
+            // Some actions open a tab, which takes a recent action of the user.
+            self.shared.last_action.set(Some(Instant::now()));
+            open.menu.select(action);
+            return;
         }
+        let info = open.menu.element_info().clone();
+        open.menu.dismiss();
+        let selection = open.description.and_then(|menu| menu.selection.clone());
+        self.run_action(action, info.link_url, info.image_url, selection.as_deref());
+    }
+
+    fn run_page_action(&mut self, action: ContextAction) {
+        self.run_action(action, None, None, None);
+    }
+
+    fn take_request(&mut self) -> Option<EngineRequest> {
+        self.shared.requests.borrow_mut().pop_front()
     }
 
     fn dialog(&self) -> Option<Rc<Dialog>> {

@@ -1,5 +1,6 @@
-use brisane::engine::ServoEngine;
-use brisane::ui::{BrowserUi, EguiUi};
+use brisane::engine::{ServoEngine, WebEngine};
+use brisane::launch::Options;
+use brisane::ui::{BrowserUi, EguiUi, normalize_address};
 
 fn main() {
     if let Err(error) = run() {
@@ -9,10 +10,19 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let engine = match brisane::storage::cache_dir() {
+    let options = Options::parse(std::env::args().skip(1))
+        .map_err(|error| format!("{error}\nusage: brisane [--private] [URL]"))?;
+    let cache = brisane::storage::cache_dir().filter(|_| !options.private);
+    let mut engine = match cache {
         Some(directory) => ServoEngine::with_cache(&directory)?,
         None => ServoEngine::new()?,
     };
-    Box::new(EguiUi).run(Box::new(engine))?;
+    if let Some(url) = &options.url {
+        engine.load_url(&normalize_address(url))?;
+    }
+    let ui = EguiUi {
+        private: options.private,
+    };
+    Box::new(ui).run(Box::new(engine))?;
     Ok(())
 }

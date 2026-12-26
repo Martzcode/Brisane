@@ -6,7 +6,8 @@ use eframe::egui;
 
 use crate::engine::{ContextAction, ContextMenu, ContextMenuItem};
 
-const WIDTH: f32 = 260.0;
+const WIDTH: f32 = 300.0;
+const MAX_SEARCH_LENGTH: usize = 24;
 
 /// How the user left the menu.
 #[derive(Debug, PartialEq, Eq)]
@@ -94,7 +95,7 @@ impl MenuPopup {
             }
             for item in group {
                 let highlighted = self.highlighted == Some(index);
-                let mut button = egui::Button::selectable(highlighted, label(item.action));
+                let mut button = egui::Button::selectable(highlighted, self.label(item.action));
                 if let Some(shortcut) = shortcut(item.action) {
                     button = button.shortcut_text(shortcut);
                 }
@@ -105,6 +106,39 @@ impl MenuPopup {
             }
         }
         chosen
+    }
+
+    /// Same wording as the other browsers.
+    fn label(&self, action: ContextAction) -> String {
+        let label = match action {
+            ContextAction::OpenLink => "Open link in new tab",
+            ContextAction::OpenLinkInWindow => "Open link in new window",
+            ContextAction::OpenLinkInPrivateWindow => "Open link in new private window",
+            ContextAction::SaveLink => "Save link",
+            ContextAction::CopyLink => "Copy link address",
+            ContextAction::OpenImage => "Open image in new tab",
+            ContextAction::SaveImage => "Save image",
+            ContextAction::CopyImage => "Copy image",
+            ContextAction::CopyImageLink => "Copy image address",
+            ContextAction::Cut => "Cut",
+            ContextAction::Copy => "Copy",
+            ContextAction::Paste => "Paste",
+            ContextAction::SelectAll => "Select all",
+            ContextAction::Back => "Back",
+            ContextAction::Forward => "Forward",
+            ContextAction::Reload => "Reload",
+            ContextAction::SavePage => "Save page",
+            ContextAction::Screenshot => "Take screenshot",
+            ContextAction::ViewSource => "View page source",
+            ContextAction::Search => {
+                let text = self.menu.selection.as_deref().unwrap_or_default();
+                let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let short: String = words.chars().take(MAX_SEARCH_LENGTH).collect();
+                let more = if short.len() < words.len() { "..." } else { "" };
+                return format!("Search the web for \"{short}{more}\"");
+            }
+        };
+        label.to_owned()
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) -> Option<MenuOutcome> {
@@ -132,23 +166,6 @@ impl MenuPopup {
     }
 }
 
-/// Same wording as the other browsers.
-fn label(action: ContextAction) -> &'static str {
-    match action {
-        ContextAction::OpenLink => "Open link in new tab",
-        ContextAction::CopyLink => "Copy link address",
-        ContextAction::OpenImage => "Open image in new tab",
-        ContextAction::CopyImageLink => "Copy image address",
-        ContextAction::Cut => "Cut",
-        ContextAction::Copy => "Copy",
-        ContextAction::Paste => "Paste",
-        ContextAction::SelectAll => "Select all",
-        ContextAction::Back => "Back",
-        ContextAction::Forward => "Forward",
-        ContextAction::Reload => "Reload",
-    }
-}
-
 fn shortcut(action: ContextAction) -> Option<&'static str> {
     let (mac, other) = match action {
         ContextAction::Cut => ("Cmd+X", "Ctrl+X"),
@@ -158,6 +175,9 @@ fn shortcut(action: ContextAction) -> Option<&'static str> {
         ContextAction::Back => ("Cmd+[", "Alt+Left"),
         ContextAction::Forward => ("Cmd+]", "Alt+Right"),
         ContextAction::Reload => ("Cmd+R", "Ctrl+R"),
+        ContextAction::SavePage => ("Cmd+S", "Ctrl+S"),
+        ContextAction::Screenshot => ("Cmd+Shift+S", "Ctrl+Shift+S"),
+        ContextAction::ViewSource => ("Cmd+U", "Ctrl+U"),
         _ => return None,
     };
     Some(if cfg!(target_os = "macos") {
