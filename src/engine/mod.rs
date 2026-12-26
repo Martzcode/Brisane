@@ -6,13 +6,16 @@
 
 mod cursor;
 mod input;
+mod select;
 mod servo_adapter;
 
 pub use cursor::Cursor;
 pub use input::{InputEvent, Key, Modifiers, MouseButton, Point};
+pub use select::{SelectItem, SelectMenu, SelectOption};
 pub use servo_adapter::ServoEngine;
 
 use std::fmt;
+use std::rc::Rc;
 
 /// Navigation state of the current page, as reported by the engine.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -74,6 +77,12 @@ pub trait WebEngine {
     fn state(&self) -> PageState;
     /// The cursor the page wants while the pointer is over it.
     fn cursor(&self) -> Cursor;
+    /// The drop-down list the page wants displayed, if any. The same `Rc` is returned for as
+    /// long as the list stays open.
+    fn select_menu(&self) -> Option<Rc<SelectMenu>>;
+    /// Closes the drop-down list with the ids of the chosen options, or `None` to leave the
+    /// selection as it was.
+    fn close_select_menu(&mut self, chosen: Option<Vec<usize>>);
     /// Asks the engine to render the current page. The result is delivered by a later
     /// [`WebEngine::poll`] and retrieved with [`WebEngine::take_frame`].
     fn request_frame(&mut self);

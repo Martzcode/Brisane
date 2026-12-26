@@ -8,8 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use brisane::engine::{
-    Cursor, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, Point, ServoEngine,
-    WebEngine,
+    Cursor, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, Point, SelectItem,
+    ServoEngine, WebEngine,
 };
 
 const TITLE: &str = "Brisane test page";
@@ -21,11 +21,21 @@ const INPUT_PAGE: &str = r#"<!DOCTYPE html><html><head><title>input</title></hea
 <input id="field" style="position:absolute;left:0;top:0;width:200px;height:40px">
 <a href="file:///etc/passwd" style="position:absolute;left:0;top:50px;width:200px;height:40px">file</a>
 <a href="/" style="position:absolute;left:0;top:100px;width:200px;height:40px">home</a>
+<select id="list" style="position:absolute;left:0;top:150px;width:200px;height:40px">
+<option>first</option><optgroup label="group"><option disabled>second</option><option>third</option></optgroup>
+</select>
 <script>
+document.getElementById("list").addEventListener("change", event => {
+    document.title = "chose " + event.target.value;
+});
 const field = document.getElementById("field");
 field.addEventListener("focus", () => document.title = "focused");
 field.addEventListener("input", () => document.title = "typed " + field.value);
 document.links[0].addEventListener("click", () => document.title = "file clicked");
+// Cancelled, so that running the tests never changes the clipboard of the machine.
+for (const type of ["copy", "cut", "paste"]) {
+    addEventListener(type, event => { event.preventDefault(); document.title = type; });
+}
 addEventListener("scroll", () => document.title = "scrolled " + (scrollY > 0));
 </script></body></html>"#;
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -101,12 +111,16 @@ fn click(engine: &mut ServoEngine, x: f32, y: f32) {
 }
 
 fn press(engine: &mut ServoEngine, key: Key) {
+    press_with(engine, key, Modifiers::default());
+}
+
+fn press_with(engine: &mut ServoEngine, key: Key, modifiers: Modifiers) {
     for pressed in [true, false] {
         engine.send_input(InputEvent::Key {
             key: key.clone(),
             pressed,
             repeat: false,
-            modifiers: Modifiers::default(),
+            modifiers,
         });
     }
 }
@@ -116,6 +130,45 @@ fn check_cursor(engine: &mut ServoEngine, x: f32, y: f32, cursor: Cursor) {
     wait_until(engine, &format!("{cursor:?} cursor"), |e| {
         e.cursor() == cursor
     });
+}
+
+/// Opens the list of `INPUT_PAGE`, dismisses it, then opens it again to choose an option.
+fn check_select(engine: &mut ServoEngine) {
+    let open = |engine: &mut ServoEngine| {
+        click(engine, 100.0, 340.0);
+        // A single click must be enough, and the list must stay open.
+        let mut open_since = None;
+        wait_until(engine, "a list that stays open", |e| {
+            if e.select_menu().is_none() {
+                open_since = None;
+                return false;
+            }
+            open_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(300)
+        });
+        engine.select_menu().expect("list")
+    };
+
+    let menu = open(engine);
+    assert_eq!((menu.x, menu.y), (0, 300));
+    assert_eq!((menu.width, menu.height), (400, 80));
+    assert!(!menu.multiple);
+    let [
+        SelectItem::Option(first),
+        SelectItem::Group { label, options },
+    ] = &menu.items[..]
+    else {
+        panic!("unexpected items: {:?}", menu.items);
+    };
+    assert_eq!(first.label, "first");
+    assert_eq!(menu.selected, [first.id]);
+    assert_eq!(label, "group");
+    assert!(options[0].disabled && !options[1].disabled);
+    engine.close_select_menu(None);
+    assert!(engine.select_menu().is_none());
+
+    open(engine);
+    engine.close_select_menu(Some(vec![options[1].id]));
+    wait_for_title(engine, "chose third");
 }
 
 /// Exercises `INPUT_PAGE` with a scale factor of 2: CSS positions are doubled.
@@ -138,6 +191,31 @@ fn check_input(engine: &mut ServoEngine, root: &str) {
     wait_for_title(engine, "typed éa");
     press(engine, Key::Backspace);
     wait_for_title(engine, "typed é");
+
+    let command = Modifiers {
+        ctrl: !cfg!(target_os = "macos"),
+        meta: cfg!(target_os = "macos"),
+        ..Modifiers::default()
+    };
+    for (key, action) in [("c", "copy"), ("x", "cut"), ("v", "paste")] {
+        press_with(engine, Key::Character(key.into()), command);
+        wait_for_title(engine, action);
+    }
+    // Servo tracks the modifiers from key events: release it, or the clicks below would open
+    // links in a new tab.
+    let command_key = if command.meta {
+        Key::Meta
+    } else {
+        Key::Control
+    };
+    engine.send_input(InputEvent::Key {
+        key: command_key,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::default(),
+    });
+
+    check_select(engine);
 
     // The click reaches the page but the navigation is refused.
     click(engine, 20.0, 120.0);
@@ -187,22 +265,23 @@ fn loads_and_renders_a_local_page() {
     assert_eq!(state.url.as_deref(), Some(url.as_str()));
     assert!(!state.can_go_forward);
 
-    // Request frames until one comes back.
-    let mut frame: Option<Frame> = None;
-    wait_until(&mut engine, "a rendered frame", |e| {
+    // The page background is pure red. The first frames may still show the blank page that
+    // precedes it, so keep asking until the center pixel has the right color.
+    wait_until(&mut engine, "a red frame", |e| {
         e.request_frame();
-        frame = e.take_frame();
-        frame.is_some()
+        let Some(Frame {
+            width,
+            height,
+            rgba,
+        }) = e.take_frame()
+        else {
+            return false;
+        };
+        assert!(width > 0 && height > 0);
+        assert_eq!(rgba.len(), width as usize * height as usize * 4);
+        let center = ((height / 2 * width + width / 2) * 4) as usize;
+        rgba[center..center + 4] == [255, 0, 0, 255]
     });
-    let frame = frame.expect("frame");
-    assert!(frame.width > 0 && frame.height > 0);
-    assert_eq!(
-        frame.rgba.len(),
-        frame.width as usize * frame.height as usize * 4
-    );
-    // The page background is pure red: check the center pixel.
-    let center = ((frame.height / 2 * frame.width + frame.width / 2) * 4) as usize;
-    assert_eq!(&frame.rgba[center..center + 4], &[255, 0, 0, 255]);
 
     check_input(&mut engine, &url);
 }

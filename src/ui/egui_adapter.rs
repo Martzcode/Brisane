@@ -1,10 +1,12 @@
-//! egui implementation of [`BrowserUi`]. Only this module and `egui_input` use egui types.
+//! egui implementation of [`BrowserUi`]. Only this module and its `egui_*` siblings use
+//! egui types.
 
 use std::time::Duration;
 
 use eframe::egui;
 
 use super::egui_input::{InputTranslator, to_cursor_icon};
+use super::egui_select::{SelectOutcome, SelectPopup};
 use super::{BrowserUi, UiError, normalize_address};
 use crate::engine::WebEngine;
 
@@ -45,6 +47,7 @@ struct BrowserApp {
     focus_page: bool,
     /// The address bar just got the focus and its content is still to be selected.
     select_address: bool,
+    select_popup: Option<SelectPopup>,
 }
 
 impl BrowserApp {
@@ -58,6 +61,7 @@ impl BrowserApp {
             input: InputTranslator::default(),
             focus_page: false,
             select_address: false,
+            select_popup: None,
         }
     }
 
@@ -170,6 +174,24 @@ impl BrowserApp {
                 egui::Image::new(texture).fit_to_exact_size(rect.size()),
             );
         }
+        self.show_select_popup(ui.ctx(), rect, scale);
+    }
+
+    fn show_select_popup(&mut self, ctx: &egui::Context, page: egui::Rect, scale: f32) {
+        let Some(menu) = self.engine.select_menu() else {
+            self.select_popup = None;
+            return;
+        };
+        let popup = match self.select_popup.take() {
+            Some(popup) if popup.is_for(&menu) => popup,
+            _ => SelectPopup::new(menu),
+        };
+        match self.select_popup.insert(popup).show(ctx, page, scale) {
+            None => return,
+            Some(SelectOutcome::Dismissed) => self.engine.close_select_menu(None),
+            Some(SelectOutcome::Chosen(ids)) => self.engine.close_select_menu(Some(ids)),
+        }
+        self.select_popup = None;
     }
 
     /// Makes the page area behave as a focusable widget and hands its input to the engine.
@@ -182,10 +204,14 @@ impl BrowserApp {
         // Read before any focus change below, so that the Enter key that validated the address
         // bar is not also typed into the page.
         let had_focus = response.has_focus();
+        // An open list takes over the input. It is drawn over the page, so egui takes the focus
+        // away from the page when an option is clicked. Keep it: Servo closes the list and ignores
+        // the choice as soon as the element loses the focus.
+        let list_open = self.select_popup.is_some();
         let pressed_on_page = ui.input(|i| {
             i.events.iter().any(|event| {
-                matches!(event, egui::Event::PointerButton { pos, pressed: true, .. }
-                    if rect.contains(*pos))
+                matches!(event, egui::Event::PointerButton { pos, pressed, .. }
+                    if rect.contains(*pos) && (*pressed || list_open))
             })
         });
         if pressed_on_page || std::mem::take(&mut self.focus_page) {
@@ -207,9 +233,14 @@ impl BrowserApp {
         let window_focused = ui.input(|i| i.focused);
         self.engine
             .set_focused(response.has_focus() && window_focused);
+        // The page still gets the release of what was pressed before the list appeared.
         let events = ui.input(|i| {
+            let mut events = i.events.clone();
+            if list_open {
+                events.retain(is_release);
+            }
             self.input
-                .translate(&i.events, rect, scale, had_focus && window_focused)
+                .translate(&events, rect, scale, had_focus && window_focused)
         });
         for event in events {
             self.engine.send_input(event);
@@ -221,6 +252,16 @@ impl BrowserApp {
                 .set_cursor_icon(to_cursor_icon(self.engine.cursor()));
         }
     }
+}
+
+fn is_release(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Key { pressed: false, .. }
+            | egui::Event::PointerButton { pressed: false, .. }
+            | egui::Event::ModifiersChanged(_)
+            | egui::Event::PointerGone
+    )
 }
 
 impl eframe::App for BrowserApp {
@@ -235,13 +276,20 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
-    use crate::engine::{Cursor, EngineError, Frame, InputEvent, Key, PageState};
+    use crate::engine::{
+        Cursor, EngineError, Frame, InputEvent, Key, PageState, SelectItem, SelectMenu,
+        SelectOption,
+    };
 
     #[derive(Default)]
     struct Log {
         loaded: Vec<String>,
         focused: bool,
+        /// Whether the page was ever told it lost the focus since this was last reset.
+        lost_focus: bool,
         input: Vec<InputEvent>,
+        select_menu: Option<Rc<SelectMenu>>,
+        closed_with: Option<Option<Vec<usize>>>,
     }
 
     impl Log {
@@ -272,7 +320,9 @@ mod tests {
         fn resize(&mut self, _width: u32, _height: u32) {}
         fn set_scale_factor(&mut self, _scale: f32) {}
         fn set_focused(&mut self, focused: bool) {
-            self.0.borrow_mut().focused = focused;
+            let mut log = self.0.borrow_mut();
+            log.lost_focus |= log.focused && !focused;
+            log.focused = focused;
         }
         fn send_input(&mut self, event: InputEvent) {
             self.0.borrow_mut().input.push(event);
@@ -283,6 +333,14 @@ mod tests {
         }
         fn cursor(&self) -> Cursor {
             Cursor::Pointer
+        }
+        fn select_menu(&self) -> Option<Rc<SelectMenu>> {
+            self.0.borrow().select_menu.clone()
+        }
+        fn close_select_menu(&mut self, chosen: Option<Vec<usize>>) {
+            let mut log = self.0.borrow_mut();
+            log.select_menu = None;
+            log.closed_with = Some(chosen);
         }
         fn request_frame(&mut self) {}
         fn take_frame(&mut self) -> Option<Frame> {
@@ -347,6 +405,93 @@ mod tests {
                 }]);
             }
         }
+    }
+
+    fn option(id: usize, disabled: bool) -> SelectOption {
+        SelectOption {
+            id,
+            label: format!("option {id}"),
+            disabled,
+        }
+    }
+
+    /// Opens a list with option 0, then a group with 1 (disabled) and 2. The page has the focus.
+    /// Also returns the height of the toolbar, that is where the page starts.
+    fn open_list(multiple: bool) -> (Harness, f32) {
+        let mut harness = Harness::new();
+        harness.click(700.0, 500.0);
+        let position = harness.log.borrow_mut().input.drain(..).find_map(|event| {
+            let InputEvent::MouseMoved(position) = event else {
+                return None;
+            };
+            Some(position)
+        });
+        let page_top = 500.0 - position.expect("the click should reach the page").y;
+
+        harness.log.borrow_mut().select_menu = Some(Rc::new(SelectMenu {
+            x: 100,
+            y: 100,
+            width: 200,
+            height: 30,
+            items: vec![
+                SelectItem::Option(option(0, false)),
+                SelectItem::Group {
+                    label: "group".to_owned(),
+                    options: vec![option(1, true), option(2, false)],
+                },
+            ],
+            selected: vec![0],
+            multiple,
+        }));
+        for _ in 0..3 {
+            harness.frame(vec![]);
+        }
+        (harness, page_top)
+    }
+
+    #[test]
+    fn a_list_is_driven_with_the_keyboard() {
+        let (mut harness, _) = open_list(false);
+        // Skips the group title and the disabled option.
+        harness.press(egui::Key::ArrowDown);
+        harness.press(egui::Key::Enter);
+        let mut log = harness.log.borrow_mut();
+        assert_eq!(log.closed_with, Some(Some(vec![2])));
+        assert_eq!(log.take_pressed_keys(), []);
+    }
+
+    #[test]
+    fn a_list_option_is_chosen_with_a_click() {
+        let (mut harness, page_top) = open_list(false);
+        // The first row is right under the element, which ends at y = 130 in the page.
+        harness.log.borrow_mut().lost_focus = false;
+        harness.click(150.0, page_top + 130.0 + 16.0);
+        let log = harness.log.borrow();
+        // Servo ignores the choice if the element loses the focus before receiving it.
+        assert!(!log.lost_focus);
+        assert_eq!(log.closed_with, Some(Some(vec![0])));
+        assert!(log.input.is_empty(), "{:?}", log.input);
+    }
+
+    #[test]
+    fn a_list_is_dismissed_by_escape_or_a_click_elsewhere() {
+        let (mut harness, _) = open_list(false);
+        harness.press(egui::Key::Escape);
+        assert_eq!(harness.log.borrow().closed_with, Some(None));
+
+        let (mut harness, _) = open_list(false);
+        harness.click(700.0, 500.0);
+        assert_eq!(harness.log.borrow().closed_with, Some(None));
+    }
+
+    #[test]
+    fn a_multiple_list_stays_open_until_left() {
+        let (mut harness, _) = open_list(true);
+        harness.press(egui::Key::ArrowDown);
+        harness.press(egui::Key::Space);
+        assert_eq!(harness.log.borrow().closed_with, None);
+        harness.press(egui::Key::Escape);
+        assert_eq!(harness.log.borrow().closed_with, Some(Some(vec![0, 2])));
     }
 
     #[test]

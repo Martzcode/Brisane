@@ -1,33 +1,66 @@
 //! Servo implementation of [`WebEngine`]. This is the only place that uses Servo types.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use servo::{
-    Code, DeviceIntRect, DeviceIntSize, DevicePoint, KeyState, KeyboardEvent, LoadStatus, Location,
-    MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NamedKey,
-    NavigationRequest, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
-    WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
+    Code, DeviceIntRect, DeviceIntSize, DevicePoint, EmbedderControl, EmbedderControlId, KeyState,
+    KeyboardEvent, LoadStatus, Location, MouseButtonAction, MouseButtonEvent,
+    MouseLeftViewportEvent, MouseMoveEvent, NamedKey, NavigationRequest, RenderingContext,
+    SelectElement, SelectElementOption, SelectElementOptionOrOptgroup, Servo, ServoBuilder,
+    SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta,
+    WheelEvent, WheelMode,
 };
 
 use super::{
     Cursor, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton, PageState, Point,
-    WebEngine, validate_url,
+    SelectItem, SelectMenu, SelectOption, WebEngine, validate_url,
 };
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// A list closed sooner than this after opening was closed by Servo, not by the user.
+const EARLY_CLOSE: Duration = Duration::from_millis(100);
+
+struct OpenSelect {
+    element: SelectElement,
+    menu: Rc<SelectMenu>,
+    since: Instant,
+}
 
 #[derive(Default)]
 struct Delegate {
     new_frame_ready: Cell<bool>,
+    select: RefCell<Option<OpenSelect>>,
+    select_closed_early: Cell<bool>,
 }
 
 impl WebViewDelegate for Delegate {
     fn notify_new_frame_ready(&self, _webview: WebView) {
         self.new_frame_ready.set(true);
+    }
+
+    /// Only drop-down lists are supported. Dropping any other control makes Servo carry on as if
+    /// the user had dismissed it.
+    fn show_embedder_control(&self, _webview: WebView, control: EmbedderControl) {
+        if let EmbedderControl::SelectElement(element) = control {
+            let menu = Rc::new(to_select_menu(&element));
+            self.select.replace(Some(OpenSelect {
+                element,
+                menu,
+                since: Instant::now(),
+            }));
+        }
+    }
+
+    fn hide_embedder_control(&self, _webview: WebView, id: EmbedderControlId) {
+        let is_shown = matches!(&*self.select.borrow(), Some(open) if open.element.id() == id);
+        if is_shown && let Some(open) = self.select.take() {
+            self.select_closed_early
+                .set(open.since.elapsed() < EARLY_CLOSE);
+        }
     }
 
     /// Servo allows every navigation by default. Links and scripts are untrusted, so they get
@@ -45,6 +78,36 @@ fn is_navigation_allowed(url: &str) -> bool {
     // Blank and inline (`srcdoc`) documents carry no external content of their own.
     let without_fragment = url.split('#').next().unwrap_or_default();
     matches!(without_fragment, "about:blank" | "about:srcdoc") || validate_url(url).is_ok()
+}
+
+fn to_select_menu(element: &SelectElement) -> SelectMenu {
+    let to_option = |option: &SelectElementOption| SelectOption {
+        id: option.id,
+        label: option.label.clone(),
+        disabled: option.is_disabled,
+    };
+    let area = element.position();
+    SelectMenu {
+        x: area.min.x,
+        y: area.min.y,
+        width: area.width(),
+        height: area.height(),
+        items: element
+            .options()
+            .iter()
+            .map(|item| match item {
+                SelectElementOptionOrOptgroup::Option(option) => {
+                    SelectItem::Option(to_option(option))
+                }
+                SelectElementOptionOrOptgroup::Optgroup { label, options } => SelectItem::Group {
+                    label: label.clone(),
+                    options: options.iter().map(to_option).collect(),
+                },
+            })
+            .collect(),
+        selected: element.selected_options(),
+        multiple: element.allow_select_multiple(),
+    }
 }
 
 fn to_servo_point(point: Point) -> WebViewPoint {
@@ -202,9 +265,37 @@ pub struct ServoEngine {
     delegate: Rc<Delegate>,
     rendering_context: Rc<SoftwareRenderingContext>,
     frame: Option<Frame>,
+    /// Where the left button was last pressed, until that press has been replayed.
+    last_press: Option<Point>,
+    left_button_down: bool,
 }
 
 impl ServoEngine {
+    /// Works around a Servo bug: a `<select>` opens its list on press, then closes it when the
+    /// same press gives it the focus. Now that it has the focus, pressing again is enough.
+    fn reopen_select(&mut self) {
+        if !self.delegate.select_closed_early.take() {
+            return;
+        }
+        // Taking the position limits this to one attempt for each press of the user.
+        let Some(position) = self.last_press.take() else {
+            return;
+        };
+        let steps: &[bool] = if self.left_button_down {
+            &[false, true]
+        } else {
+            &[true, false]
+        };
+        for &pressed in steps {
+            self.webview
+                .notify_input_event(to_servo_event(InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed,
+                    position,
+                }));
+        }
+    }
+
     pub fn new() -> Result<Self, EngineError> {
         // Installing the provider fails if one is already installed, which is fine.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -239,6 +330,8 @@ impl ServoEngine {
             delegate,
             rendering_context,
             frame: None,
+            last_press: None,
+            left_button_down: false,
         })
     }
 }
@@ -282,11 +375,23 @@ impl WebEngine for ServoEngine {
     }
 
     fn send_input(&mut self, event: InputEvent) {
+        if let InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed,
+            position,
+        } = event
+        {
+            self.left_button_down = pressed;
+            if pressed {
+                self.last_press = Some(position);
+            }
+        }
         self.webview.notify_input_event(to_servo_event(event));
     }
 
     fn poll(&mut self) {
         self.servo.spin_event_loop();
+        self.reopen_select();
     }
 
     fn state(&self) -> PageState {
@@ -304,6 +409,21 @@ impl WebEngine for ServoEngine {
 
     fn cursor(&self) -> Cursor {
         from_servo_cursor(self.webview.cursor())
+    }
+
+    fn select_menu(&self) -> Option<Rc<SelectMenu>> {
+        let select = self.delegate.select.borrow();
+        select.as_ref().map(|open| open.menu.clone())
+    }
+
+    fn close_select_menu(&mut self, chosen: Option<Vec<usize>>) {
+        let select = self.delegate.select.take();
+        if let Some(OpenSelect { mut element, .. }) = select {
+            if let Some(chosen) = chosen {
+                element.select(chosen);
+            }
+            element.submit();
+        }
     }
 
     fn request_frame(&mut self) {

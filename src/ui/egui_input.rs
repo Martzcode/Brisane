@@ -70,6 +70,11 @@ impl InputTranslator {
                         out.push(self.key_event(key, false, false));
                     }
                 }
+                // egui swallows the clipboard shortcuts. Give them back to the page, which reads
+                // or writes the clipboard itself.
+                egui::Event::Copy if focused => self.press_shortcut("c", &mut out),
+                egui::Event::Cut if focused => self.press_shortcut("x", &mut out),
+                egui::Event::Paste(_) if focused => self.press_shortcut("v", &mut out),
                 egui::Event::ModifiersChanged(modifiers) if focused => {
                     self.sync_modifiers(to_modifiers(*modifiers), &mut out);
                 }
@@ -139,6 +144,26 @@ impl InputTranslator {
             repeat,
             modifiers: self.modifiers,
         }
+    }
+
+    /// Sends a shortcut in its usual form, whatever keys triggered it (Shift+Insert also pastes
+    /// on Windows, for example).
+    fn press_shortcut(&mut self, character: &str, out: &mut Vec<InputEvent>) {
+        let is_mac = cfg!(target_os = "macos");
+        let held = self.modifiers;
+        let command = Modifiers {
+            ctrl: !is_mac,
+            meta: is_mac,
+            ..Modifiers::default()
+        };
+        self.sync_modifiers(command, out);
+        for pressed in [true, false] {
+            let key = Key::Character(character.to_owned());
+            out.push(self.key_event(key, pressed, false));
+        }
+        // Without this the page would believe the modifier is still down, and treat the next
+        // click on a link as a Ctrl+click.
+        self.sync_modifiers(held, out);
     }
 
     fn press_key(&mut self, source: egui::Key, key: Key, repeat: bool, out: &mut Vec<InputEvent>) {
@@ -391,6 +416,36 @@ mod tests {
         let events = [key(egui::Key::A, true, egui::Modifiers::CTRL)];
         let out = keys(input.translate(&events, RECT, 1.0, true));
         assert_eq!(out, [(Key::Control, true), (character("a"), true)]);
+    }
+
+    #[test]
+    fn clipboard_shortcuts_reach_the_focused_page() {
+        let events = [
+            egui::Event::Copy,
+            egui::Event::Cut,
+            egui::Event::Paste("text".to_owned()),
+        ];
+        let mut input = InputTranslator::default();
+        assert!(input.translate(&events, RECT, 1.0, false).is_empty());
+
+        let command = if cfg!(target_os = "macos") {
+            Key::Meta
+        } else {
+            Key::Control
+        };
+        let out = keys(input.translate(&events, RECT, 1.0, true));
+        let expected: Vec<(Key, bool)> = ["c", "x", "v"]
+            .into_iter()
+            .flat_map(|text| {
+                [
+                    (command.clone(), true),
+                    (character(text), true),
+                    (character(text), false),
+                    (command.clone(), false),
+                ]
+            })
+            .collect();
+        assert_eq!(out, expected);
     }
 
     #[test]

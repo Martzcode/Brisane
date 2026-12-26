@@ -17,6 +17,11 @@ eframe = { version = "0.38", default-features = false, features = ["glow", "defa
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["x11", "wayland"] }
 
+# System clipboard for Ctrl+C and Ctrl+V. Servo already brings the crate it needs here, while on
+# Linux it would add several Wayland ones.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["clipboard"] }
+
 # Packaging metadata (used only by release tooling, adds no dependency).
 [package.metadata.deb]
 name = "brisane"
