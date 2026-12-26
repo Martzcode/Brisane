@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use servo::{
-    Code, CreateNewWebViewRequest, DeviceIntRect, DeviceIntSize, DevicePoint, EmbedderControl,
-    EmbedderControlId, KeyState, KeyboardEvent, LoadStatus, Location, MouseButtonAction,
-    MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NamedKey, NavigationRequest,
-    Preferences, RenderingContext, SelectElement, SelectElementOption,
+    Code, ContextMenuAction, CreateNewWebViewRequest, DeviceIntRect, DeviceIntSize, DevicePoint,
+    EmbedderControl, EmbedderControlId, KeyState, KeyboardEvent, LoadStatus, Location,
+    MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NamedKey,
+    NavigationRequest, Preferences, RenderingContext, SelectElement, SelectElementOption,
     SelectElementOptionOrOptgroup, Servo, ServoBuilder, SimpleDialog, SoftwareRenderingContext,
     WebView, WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint, WheelDelta, WheelEvent,
     WheelMode,
@@ -21,9 +21,9 @@ use url::{Host, Url};
 
 use super::http_cache::HttpCacheFiles;
 use super::{
-    Cursor, Dialog, DialogAnswer, DialogKind, EngineError, Frame, InputEvent, Key, Modifiers,
-    MouseButton, PageState, Point, Security, SelectItem, SelectMenu, SelectOption, Tab, TabId,
-    Waker, WebEngine, validate_url,
+    ContextMenu, ContextMenuItem, Cursor, Dialog, DialogAnswer, DialogKind, EngineError, Frame,
+    InputEvent, Key, Modifiers, MouseButton, PageState, Point, Security, SelectItem, SelectMenu,
+    SelectOption, Tab, TabId, Waker, WebEngine, validate_url,
 };
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
@@ -128,6 +128,7 @@ struct Delegate {
     new_frame_ready: Cell<bool>,
     select: RefCell<Option<OpenSelect>>,
     select_closed_early: Cell<bool>,
+    menu: RefCell<Option<(servo::ContextMenu, Rc<ContextMenu>)>>,
     dialog: RefCell<Option<(SimpleDialog, Rc<Dialog>)>>,
     /// Message boxes opened by the page since it was loaded.
     dialog_count: Cell<u32>,
@@ -141,6 +142,7 @@ impl Delegate {
             new_frame_ready: Cell::default(),
             select: RefCell::default(),
             select_closed_early: Cell::default(),
+            menu: RefCell::default(),
             dialog: RefCell::default(),
             dialog_count: Cell::default(),
             dialogs_blocked: Cell::default(),
@@ -234,6 +236,9 @@ impl WebViewDelegate for Delegate {
     fn show_embedder_control(&self, webview: WebView, control: EmbedderControl) {
         if let EmbedderControl::SimpleDialog(dialog) = control {
             self.show_dialog(&webview, dialog);
+        } else if let EmbedderControl::ContextMenu(menu) = control {
+            let description = Rc::new(to_context_menu(&menu, &webview));
+            self.menu.replace(Some((menu, description)));
         } else if let EmbedderControl::SelectElement(element) = control {
             let menu = Rc::new(to_select_menu(&element));
             self.select.replace(Some(OpenSelect {
@@ -245,6 +250,10 @@ impl WebViewDelegate for Delegate {
     }
 
     fn hide_embedder_control(&self, _webview: WebView, id: EmbedderControlId) {
+        let is_menu = matches!(&*self.menu.borrow(), Some((menu, _)) if menu.id() == id);
+        if is_menu {
+            self.menu.take();
+        }
         let is_shown = matches!(&*self.select.borrow(), Some(open) if open.element.id() == id);
         if is_shown && let Some(open) = self.select.take() {
             self.select_closed_early
@@ -285,6 +294,41 @@ fn is_navigation_allowed(url: &str) -> bool {
     // Blank and inline (`srcdoc`) documents carry no external content of their own.
     let without_fragment = url.split('#').next().unwrap_or_default();
     matches!(without_fragment, "about:blank" | "about:srcdoc") || validate_url(url).is_ok()
+}
+
+fn to_context_menu(menu: &servo::ContextMenu, webview: &WebView) -> ContextMenu {
+    let position = menu.position();
+    ContextMenu {
+        x: position.min.x,
+        y: position.min.y,
+        items: menu
+            .items()
+            .iter()
+            .enumerate()
+            .map(|(id, item)| match item {
+                servo::ContextMenuItem::Item {
+                    label,
+                    action,
+                    enabled,
+                } => {
+                    // Servo does not know about tabs, and always enables the history actions.
+                    let (label, enabled) = match action {
+                        ContextMenuAction::OpenLinkInNewWebView => ("Open Link in New Tab", true),
+                        ContextMenuAction::OpenImageInNewView => ("Open Image in New Tab", true),
+                        ContextMenuAction::GoBack => ("Back", webview.can_go_back()),
+                        ContextMenuAction::GoForward => ("Forward", webview.can_go_forward()),
+                        _ => (label.as_str(), *enabled),
+                    };
+                    ContextMenuItem::Action {
+                        id,
+                        label: label.to_owned(),
+                        enabled,
+                    }
+                }
+                servo::ContextMenuItem::Separator => ContextMenuItem::Separator,
+            })
+            .collect(),
+    }
 }
 
 fn to_select_menu(element: &SelectElement) -> SelectMenu {
@@ -867,6 +911,29 @@ impl WebEngine for ServoEngine {
                 element.select(chosen);
             }
             element.submit();
+        }
+    }
+
+    fn context_menu(&self) -> Option<Rc<ContextMenu>> {
+        let menu = self.active().delegate.menu.borrow();
+        menu.as_ref().map(|(_, description)| description.clone())
+    }
+
+    fn close_context_menu(&mut self, chosen: Option<usize>) {
+        let Some((menu, _)) = self.active().delegate.menu.take() else {
+            return;
+        };
+        let action = match chosen.and_then(|id| menu.items().get(id)) {
+            Some(servo::ContextMenuItem::Item { action, .. }) => Some(*action),
+            _ => None,
+        };
+        match action {
+            Some(action) => {
+                // Some actions open a tab, which takes a recent action of the user.
+                self.shared.last_action.set(Some(Instant::now()));
+                menu.select(action);
+            }
+            None => menu.dismiss(),
         }
     }
 

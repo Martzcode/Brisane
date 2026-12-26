@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use super::egui_context_menu::{MenuOutcome, MenuPopup};
 use super::egui_dialog::DialogBox;
 use super::egui_input::{InputTranslator, to_cursor_icon};
 use super::egui_select::{SelectOutcome, SelectPopup};
@@ -60,6 +61,7 @@ struct BrowserApp {
     /// The address bar just got the focus and its content is still to be selected.
     select_address: bool,
     select_popup: Option<SelectPopup>,
+    menu_popup: Option<MenuPopup>,
     dialog: Option<DialogBox>,
     /// Tab the state above belongs to.
     tab: TabId,
@@ -80,6 +82,7 @@ impl BrowserApp {
             focus_page: false,
             select_address: false,
             select_popup: None,
+            menu_popup: None,
             dialog: None,
         }
     }
@@ -177,6 +180,7 @@ impl BrowserApp {
             self.address = displayed_address(url);
             self.error = None;
             self.select_popup = None;
+            self.menu_popup = None;
             self.dialog = None;
             self.texture = None;
             self.focus_page = !self.focus_address;
@@ -241,6 +245,7 @@ impl BrowserApp {
                 .image(texture.id(), area, uv, egui::Color32::WHITE);
         }
         self.show_select_popup(ui.ctx(), rect, scale);
+        self.show_context_menu(ui.ctx(), rect, scale);
         self.show_dialog(ui.ctx(), rect);
     }
 
@@ -259,6 +264,23 @@ impl BrowserApp {
             self.dialog = None;
             self.focus_page = true;
         }
+    }
+
+    fn show_context_menu(&mut self, ctx: &egui::Context, page: egui::Rect, scale: f32) {
+        let Some(menu) = self.engine.context_menu() else {
+            self.menu_popup = None;
+            return;
+        };
+        let popup = match self.menu_popup.take() {
+            Some(popup) if popup.is_for(&menu) => popup,
+            _ => MenuPopup::new(menu),
+        };
+        match self.menu_popup.insert(popup).show(ctx, page, scale) {
+            None => return,
+            Some(MenuOutcome::Dismissed) => self.engine.close_context_menu(None),
+            Some(MenuOutcome::Chosen(id)) => self.engine.close_context_menu(Some(id)),
+        }
+        self.menu_popup = None;
     }
 
     fn show_select_popup(&mut self, ctx: &egui::Context, page: egui::Rect, scale: f32) {
@@ -288,10 +310,10 @@ impl BrowserApp {
         // Read before any focus change below, so that the Enter key that validated the address
         // bar is not also typed into the page.
         let had_focus = response.has_focus();
-        // An open list takes over the input. It is drawn over the page, so egui takes the focus
-        // away from the page when an option is clicked. Keep it: Servo closes the list and ignores
-        // the choice as soon as the element loses the focus.
-        let list_open = self.select_popup.is_some();
+        // An open list or menu takes over the input. It is drawn over the page, so egui takes the
+        // focus away from the page when an option is clicked. Keep it: Servo closes the list and
+        // ignores the choice as soon as the element loses the focus.
+        let list_open = self.select_popup.is_some() || self.menu_popup.is_some();
         let dialog_open = self.dialog.is_some();
         let pressed_on_page = ui.input(|i| {
             i.events.iter().any(|event| {
@@ -392,8 +414,8 @@ mod tests {
 
     use super::*;
     use crate::engine::{
-        Cursor, Dialog, DialogAnswer, DialogKind, EngineError, Frame, InputEvent, Key, PageState,
-        SelectItem, SelectMenu, SelectOption, Tab, Waker,
+        ContextMenu, ContextMenuItem, Cursor, Dialog, DialogAnswer, DialogKind, EngineError, Frame,
+        InputEvent, Key, PageState, SelectItem, SelectMenu, SelectOption, Tab, Waker,
     };
 
     #[derive(Default)]
@@ -409,6 +431,8 @@ mod tests {
         input: Vec<InputEvent>,
         select_menu: Option<Rc<SelectMenu>>,
         closed_with: Option<Option<Vec<usize>>>,
+        menu: Option<Rc<ContextMenu>>,
+        menu_choice: Option<Option<usize>>,
         dialog: Option<Rc<Dialog>>,
         answer: Option<(DialogAnswer, bool)>,
         loading: bool,
@@ -501,6 +525,14 @@ mod tests {
             let mut log = self.0.borrow_mut();
             log.select_menu = None;
             log.closed_with = Some(chosen);
+        }
+        fn context_menu(&self) -> Option<Rc<ContextMenu>> {
+            self.0.borrow().menu.clone()
+        }
+        fn close_context_menu(&mut self, chosen: Option<usize>) {
+            let mut log = self.0.borrow_mut();
+            log.menu = None;
+            log.menu_choice = Some(chosen);
         }
         fn dialog(&self) -> Option<Rc<Dialog>> {
             self.0.borrow().dialog.clone()
@@ -783,6 +815,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Opens a menu with action 0 (disabled), a separator and actions 2 and 3.
+    fn open_menu() -> Harness {
+        let mut harness = Harness::new();
+        harness.click(700.0, 500.0);
+        let action = |id, label: &str, enabled| ContextMenuItem::Action {
+            id,
+            label: label.to_owned(),
+            enabled,
+        };
+        harness.log.borrow_mut().input.clear();
+        harness.log.borrow_mut().menu = Some(Rc::new(ContextMenu {
+            x: 100,
+            y: 100,
+            items: vec![
+                action(0, "Back", false),
+                ContextMenuItem::Separator,
+                action(2, "Copy link", true),
+                action(3, "Open link", true),
+            ],
+        }));
+        for _ in 0..3 {
+            harness.frame(vec![]);
+        }
+        harness
+    }
+
+    #[test]
+    fn the_context_menu_is_driven_with_the_mouse() {
+        let mut harness = open_menu();
+        let position = harness.position_of("Open link");
+        harness.log.borrow_mut().lost_focus = false;
+        harness.click(position.x, position.y);
+        assert_eq!(harness.log.borrow().menu_choice, Some(Some(3)));
+        // The element has to stay focused for actions such as pasting.
+        assert!(!harness.log.borrow().lost_focus);
+        assert!(harness.log.borrow().input.is_empty());
+
+        let mut harness = open_menu();
+        let position = harness.position_of("Back");
+        harness.click(position.x, position.y);
+        assert_eq!(harness.log.borrow().menu_choice, None);
+        harness.click(700.0, 500.0);
+        assert_eq!(harness.log.borrow().menu_choice, Some(None));
+    }
+
+    #[test]
+    fn the_context_menu_is_driven_with_the_keyboard() {
+        let mut harness = open_menu();
+        harness.press(egui::Key::ArrowDown);
+        harness.press(egui::Key::Enter);
+        assert_eq!(harness.log.borrow().menu_choice, Some(Some(2)));
+
+        let mut harness = open_menu();
+        harness.press(egui::Key::Escape);
+        assert_eq!(harness.log.borrow().menu_choice, Some(None));
+        assert_eq!(harness.log.borrow_mut().take_pressed_keys(), []);
     }
 
     fn open_dialog(kind: DialogKind, repeated: bool) -> Harness {

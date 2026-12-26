@@ -30,7 +30,7 @@ Powered by the [Servo](https://servo.org/) engine and [egui](https://github.com/
 - Page rendering with Servo, a modern engine written in Rust
 - Mouse, wheel and keyboard input, including international keyboard layouts
 - Address bar, back, forward and reload
-- Text fields, drop-down lists and native cursors
+- Text fields, drop-down lists, context menus and native cursors
 - Page messages (`alert`, `confirm`, `prompt`) that cannot be mistaken for the browser's own
 - Disk cache, for faster repeat visits
 - Copy, cut and paste (pasting is not available on Linux yet)
@@ -51,7 +51,6 @@ macOS packages are paused for now. You can still [build Brisane from source](#bu
 
 ## Roadmap
 
-- [ ] Context menus
 - [ ] Process isolation and sandboxing of web content
 - [ ] Search from the address bar
 

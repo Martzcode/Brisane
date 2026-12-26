@@ -8,8 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use brisane::engine::{
-    Cursor, DialogAnswer, DialogKind, EngineError, Frame, InputEvent, Key, Modifiers, MouseButton,
-    Point, SelectItem, ServoEngine, WebEngine,
+    ContextMenu, ContextMenuItem, Cursor, DialogAnswer, DialogKind, EngineError, Frame, InputEvent,
+    Key, Modifiers, MouseButton, Point, SelectItem, ServoEngine, WebEngine,
 };
 
 const TITLE: &str = "Brisane test page";
@@ -104,11 +104,15 @@ fn wait_for_title(engine: &mut ServoEngine, title: &str) {
 }
 
 fn click(engine: &mut ServoEngine, x: f32, y: f32) {
+    click_with(engine, MouseButton::Left, x, y);
+}
+
+fn click_with(engine: &mut ServoEngine, button: MouseButton, x: f32, y: f32) {
     let position = Point { x, y };
     engine.send_input(InputEvent::MouseMoved(position));
     for pressed in [true, false] {
         engine.send_input(InputEvent::MouseButton {
-            button: MouseButton::Left,
+            button,
             pressed,
             position,
         });
@@ -248,6 +252,39 @@ fn check_tabs(engine: &mut ServoEngine, root: &str) {
     engine.close_tab(last);
     assert_eq!(engine.tabs().len(), 1);
     assert_ne!(engine.active_tab(), last);
+}
+
+/// Right clicks on a link of `INPUT_PAGE`, then on an empty area.
+fn check_context_menu(engine: &mut ServoEngine) {
+    let open = |engine: &mut ServoEngine, x, y| {
+        click_with(engine, MouseButton::Right, x, y);
+        wait_until(engine, "the menu", |e| e.context_menu().is_some());
+        engine.context_menu().expect("menu")
+    };
+    let find = |menu: &ContextMenu, text: &str| {
+        menu.items.iter().find_map(|item| match item {
+            ContextMenuItem::Action { id, label, .. } if label.contains(text) => Some(*id),
+            _ => None,
+        })
+    };
+
+    let menu = open(engine, 700.0, 500.0);
+    assert!(find(&menu, "Reload").is_some(), "{:?}", menu.items);
+    assert!(find(&menu, "Link").is_none(), "{:?}", menu.items);
+    engine.close_context_menu(None);
+    assert!(engine.context_menu().is_none());
+
+    let menu = open(engine, 20.0, 220.0);
+    let open_link =
+        find(&menu, "Open Link in New Tab").unwrap_or_else(|| panic!("{:?}", menu.items));
+    let first = engine.active_tab();
+    engine.close_context_menu(Some(open_link));
+    wait_until(engine, "the tab of the menu", |e| e.tabs().len() > 1);
+    let opened = engine.active_tab();
+    assert_ne!(opened, first);
+    wait_for_title(engine, TITLE);
+    engine.close_tab(opened);
+    assert_eq!(engine.active_tab(), first);
 }
 
 /// Opens the list of `INPUT_PAGE`, dismisses it, then opens it again to choose an option.
@@ -405,6 +442,7 @@ fn loads_and_renders_a_local_page() {
 
     engine.load_url(&format!("{url}input")).expect("load_url");
     wait_for_title(&mut engine, "input");
+    check_context_menu(&mut engine);
     check_tabs(&mut engine, &url);
     check_dialogs(&mut engine, &url);
 
