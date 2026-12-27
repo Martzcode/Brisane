@@ -23,10 +23,12 @@ const EMPTY_DATABASE: &[u8] = include_bytes!("empty_http_cache.sqlite3");
 /// The number has to change when Servo changes the format of what it stores.
 const DATABASE_NAME: &str = "http-cache-1.sqlite3";
 const LOCK_NAME: &str = "http-cache.lock";
+const CLEAR_NAME: &str = "http-cache.clear";
 
 /// Exclusive access to the cache, until dropped.
 pub(super) struct HttpCacheFiles {
     pub database: PathBuf,
+    clear_mark: PathBuf,
     _lock: File,
 }
 
@@ -41,6 +43,11 @@ impl HttpCacheFiles {
             Err(fs::TryLockError::Error(error)) => return Err(error),
         }
         let database = directory.join(DATABASE_NAME);
+        let clear_mark = directory.join(CLEAR_NAME);
+        if clear_mark.exists() {
+            remove_database(&database)?;
+            fs::remove_file(&clear_mark)?;
+        }
         match File::create_new(&database) {
             Ok(mut file) => file.write_all(EMPTY_DATABASE)?,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -48,9 +55,30 @@ impl HttpCacheFiles {
         }
         Ok(Some(Self {
             database,
+            clear_mark,
             _lock: lock,
         }))
     }
+}
+
+impl HttpCacheFiles {
+    /// Servo can empty the database, but SQLite leaves the content readable in its file, which
+    /// cannot be removed while in use. Do it the next time.
+    pub fn clear_next_time(&self) -> io::Result<()> {
+        File::create(&self.clear_mark).map(drop)
+    }
+}
+
+fn remove_database(database: &Path) -> io::Result<()> {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut path = database.as_os_str().to_owned();
+        path.push(suffix);
+        match fs::remove_file(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The cache tells which sites were visited: keep it from the other users of the machine. On
@@ -83,7 +111,19 @@ mod tests {
             .expect("open")
             .expect("free");
         assert_eq!(fs::read(&second.database).expect("read"), b"content");
+
+        // Unless it was cleared.
+        second.clear_next_time().expect("clear");
         drop(second);
+        let open = || {
+            HttpCacheFiles::open(&directory)
+                .expect("open")
+                .expect("free")
+        };
+        let third = open();
+        assert_eq!(fs::read(&third.database).expect("read"), EMPTY_DATABASE);
+        assert!(!third.clear_mark.exists());
+        drop(third);
         fs::remove_dir_all(directory).expect("clean up");
     }
 }

@@ -13,13 +13,16 @@ pub fn resolve(input: &str, engine: SearchEngine) -> String {
     if let Some(text) = input.strip_prefix('?') {
         return engine.url(text).into();
     }
+    parse(input).unwrap_or_else(|| engine.url(input).into())
+}
+
+/// Turns the text into a URL if it looks like an address. The result is not trusted either.
+pub fn parse(input: &str) -> Option<String> {
+    let input = input.trim();
     if input.contains("://") {
-        return input.to_owned();
+        return Some(input.to_owned());
     }
-    match site_scheme(input) {
-        Some(scheme) => format!("{scheme}://{input}"),
-        None => engine.url(input).into(),
-    }
+    site_scheme(input).map(|scheme| format!("{scheme}://{input}"))
 }
 
 /// Scheme to use if the text is an address without one: secure, except on this machine, where

@@ -60,6 +60,8 @@ fn serve_page() -> String {
                 }
                 let page = if buf[..read].starts_with(b"GET /input ") {
                     INPUT_PAGE
+                } else if buf[..read].starts_with(b"GET /preferences ") {
+                    PREFERENCES_PAGE
                 } else if buf[..read].starts_with(b"GET /fonts ") {
                     FONT_PAGE
                 } else if buf[..read].starts_with(b"GET /dialogs ") {
@@ -147,6 +149,42 @@ fn check_cursor(engine: &mut ServoEngine, x: f32, y: f32, cursor: Cursor) {
     wait_until(engine, &format!("{cursor:?} cursor"), |e| {
         e.cursor() == cursor
     });
+}
+
+/// Tells the preferences it receives.
+const PREFERENCES_PAGE: &str = r#"<!DOCTYPE html><title>preferences</title><script>
+const dark = matchMedia("(prefers-color-scheme: dark)");
+const show = () => document.title = devicePixelRatio + " " + dark.matches;
+show();
+onresize = show;
+dark.addEventListener("change", show);
+</script>"#;
+
+/// Expects a scale factor of 2, and leaves a single tab.
+fn check_preferences(engine: &mut ServoEngine, root: &str) {
+    let url = format!("{root}preferences");
+    engine.load_url(&url).expect("load_url");
+    wait_for_title(engine, "2 false");
+    assert_eq!(engine.zoom(), 1.0);
+
+    // The pages that are already open follow, and so do the next ones.
+    engine.set_default_zoom(1.5);
+    engine.set_dark(true);
+    wait_for_title(engine, "3 true");
+    let first = engine.active_tab();
+    engine.open_tab();
+    engine.load_url(&url).expect("load_url");
+    wait_for_title(engine, "3 true");
+
+    // Each tab can then have its own zoom.
+    engine.set_zoom(0.5);
+    wait_for_title(engine, "1 true");
+    engine.close_tab(engine.active_tab());
+    assert_eq!(engine.active_tab(), first);
+    assert_eq!(engine.zoom(), 1.5);
+    engine.set_default_zoom(1.0);
+    engine.set_dark(false);
+    wait_for_title(engine, "2 false");
 }
 
 /// Sites wait for this answer before drawing in a canvas.
@@ -492,6 +530,7 @@ fn main() {
     check_context_menu(&mut engine);
     check_tabs(&mut engine, &url);
     check_dialogs(&mut engine, &url);
+    check_preferences(&mut engine, &url);
 
     engine.load_url(&format!("{url}fonts")).expect("load_url");
     wait_for_title(&mut engine, "fonts ready");

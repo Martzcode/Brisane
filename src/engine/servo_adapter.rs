@@ -743,6 +743,8 @@ pub struct ServoEngine {
     /// Each site runs in its own process.
     isolated: bool,
     last_check: Instant,
+    default_zoom: f32,
+    theme: servo::Theme,
     http_cache: Option<HttpCacheFiles>,
     wake: Arc<WakeState>,
     shared: Rc<Shared>,
@@ -788,6 +790,7 @@ impl ServoEngine {
                 .hidpi_scale_factor(tab.webview.hidpi_scale_factor())
                 .delegate(delegate.clone())
                 .build();
+            self.prepare(&webview);
             if index == self.active {
                 webview.show();
                 self.frame = None;
@@ -950,8 +953,15 @@ impl ServoEngine {
         self.tabs.iter().position(|tab| tab.id == id)
     }
 
+    /// Gives a new page the preferences of the user.
+    fn prepare(&self, webview: &WebView) {
+        webview.set_page_zoom(self.default_zoom);
+        webview.notify_theme_change(self.theme);
+    }
+
     /// Adds a tab next to the active one and switches to it.
     fn insert_tab(&mut self, webview: WebView, delegate: Rc<Delegate>, ready: bool) {
+        self.prepare(&webview);
         let tab = ServoTab {
             id: self.next_id(),
             webview,
@@ -1123,6 +1133,8 @@ impl ServoEngine {
             servo,
             isolated,
             last_check: Instant::now(),
+            default_zoom: 1.0,
+            theme: servo::Theme::Light,
             http_cache,
             wake,
             shared,
@@ -1249,6 +1261,41 @@ impl WebEngine for ServoEngine {
             let mut factor = self.active().webview.hidpi_scale_factor();
             factor.0 = scale;
             self.active().webview.set_hidpi_scale_factor(factor);
+        }
+    }
+
+    fn zoom(&self) -> f32 {
+        self.active().webview.page_zoom()
+    }
+
+    fn set_zoom(&mut self, zoom: f32) {
+        self.active().webview.set_page_zoom(zoom);
+    }
+
+    fn set_default_zoom(&mut self, zoom: f32) {
+        self.default_zoom = zoom;
+        for tab in &self.tabs {
+            tab.webview.set_page_zoom(zoom);
+        }
+    }
+
+    fn set_dark(&mut self, dark: bool) {
+        self.theme = if dark {
+            servo::Theme::Dark
+        } else {
+            servo::Theme::Light
+        };
+        for tab in &self.tabs {
+            tab.webview.notify_theme_change(self.theme);
+        }
+    }
+
+    fn clear_cache(&mut self) {
+        self.servo.network_manager().clear_cache();
+        let cache = self.http_cache.as_ref();
+        if let Some(Err(error)) = cache.map(HttpCacheFiles::clear_next_time) {
+            let message = format!("The cache was not fully cleared: {error}");
+            self.request(EngineRequest::Report(message));
         }
     }
 

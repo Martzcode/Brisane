@@ -17,11 +17,13 @@ use super::egui_tabs::{self, TabAction};
 use super::{BrowserUi, UiError};
 use crate::engine::{ContextAction, EngineRequest, Security, TabId, WebEngine};
 use crate::search::SearchEngine;
-use crate::settings::{Settings, SettingsStore};
+use crate::settings::{Settings, SettingsStore, Theme, next_zoom};
 use crate::{address, downloads, launch, storage};
 
 /// The engine asks for a repaint when it needs one. This is only a safety net.
 const IDLE_INTERVAL: Duration = Duration::from_millis(250);
+/// Distance to scroll with a touchpad to change the zoom by one level.
+const ZOOM_SCROLL: f32 = 50.0;
 const NOTICE_DURATION: Duration = Duration::from_secs(6);
 /// Time given to the engine in each frame while a page loads. Leaves enough of the usual 16 ms to
 /// draw the interface.
@@ -95,6 +97,11 @@ struct BrowserApp {
     settings: Settings,
     store: SettingsStore,
     settings_open: bool,
+    /// Settings already taken into account.
+    applied: Option<Settings>,
+    dark: Option<bool>,
+    /// Distance scrolled with a touchpad since the last change of zoom.
+    zoom_scroll: f32,
     downloads: Option<PathBuf>,
     open_window: fn(&launch::Options) -> io::Result<()>,
     /// Message about something that was just done, and when it appeared.
@@ -111,6 +118,9 @@ impl BrowserApp {
             settings: Settings::default(),
             store: SettingsStore::default(),
             settings_open: false,
+            applied: None,
+            dark: None,
+            zoom_scroll: 0.0,
             downloads: storage::downloads_dir(),
             open_window: launch::open_window,
             notice: None,
@@ -234,15 +244,71 @@ impl BrowserApp {
         self.settings.search_engine
     }
 
+    /// Makes the settings effective when they change, whatever window it was from.
+    fn apply_settings(&mut self, ctx: &egui::Context) {
+        let applied = self.applied.replace(self.settings.clone());
+        let is_new = |changed: fn(&Settings, &Settings) -> bool| {
+            applied
+                .as_ref()
+                .is_none_or(|applied| changed(applied, &self.settings))
+        };
+        if applied.is_none() {
+            // Zooming applies to the page only, not to the whole interface.
+            ctx.options_mut(|options| options.zoom_with_keyboard = false);
+        }
+        if is_new(|old, new| old.theme != new.theme) {
+            ctx.set_theme(match self.settings.theme {
+                Theme::System => egui::ThemePreference::System,
+                Theme::Light => egui::ThemePreference::Light,
+                Theme::Dark => egui::ThemePreference::Dark,
+            });
+        }
+        if is_new(|old, new| old.zoom != new.zoom) {
+            self.engine
+                .set_default_zoom(f32::from(self.settings.zoom) / 100.0);
+        }
+        // The one of the system can change at any time.
+        let dark = ctx.theme() == egui::Theme::Dark;
+        if self.dark.replace(dark) != Some(dark) {
+            self.engine.set_dark(dark);
+        }
+    }
+
+    fn save_directory(&self) -> Option<PathBuf> {
+        let chosen = PathBuf::from(self.settings.downloads.trim());
+        if chosen.is_absolute() {
+            Some(chosen)
+        } else {
+            self.downloads.clone()
+        }
+    }
+
+    /// `larger` is `None` to go back to the default zoom.
+    fn change_zoom(&mut self, larger: Option<bool>) {
+        let current = (self.engine.zoom() * 100.0).round() as u16;
+        let zoom = match larger {
+            Some(larger) => next_zoom(current, larger),
+            None => self.settings.zoom,
+        };
+        self.engine.set_zoom(f32::from(zoom) / 100.0);
+        self.notify(format!("Zoom: {zoom}%"));
+    }
+
     fn show_settings(&mut self, ctx: &egui::Context, page: egui::Rect) {
         if !self.settings_open {
             return;
         }
-        let mut settings = self.settings;
-        self.settings_open = egui_settings::show(ctx, page, &mut settings);
+        let mut settings = self.settings.clone();
+        let default = self.downloads.as_deref();
+        let outcome = egui_settings::show(ctx, page, &mut settings, default);
+        self.settings_open = outcome.open;
+        if outcome.clear_cache {
+            self.engine.clear_cache();
+            self.notify("Cached files cleared".to_owned());
+        }
         if settings != self.settings {
             self.settings = settings;
-            if let Err(error) = self.store.save(settings) {
+            if let Err(error) = self.store.save(&self.settings) {
                 self.notify(format!("Could not save the settings: {error}"));
             }
         }
@@ -257,8 +323,8 @@ impl BrowserApp {
             match request {
                 EngineRequest::OpenWindow { url, private } => self.launch(private, Some(url)),
                 EngineRequest::Save { name, content } => {
-                    let result = match &self.downloads {
-                        Some(directory) => downloads::save(directory, &name, &content),
+                    let result = match self.save_directory() {
+                        Some(directory) => downloads::save(&directory, &name, &content),
                         None => Err(io::ErrorKind::NotFound.into()),
                     };
                     self.notify(match result {
@@ -332,6 +398,16 @@ impl BrowserApp {
                 self.launch(private, None);
             }
         }
+        for (key, larger) in [
+            (Key::Plus, Some(true)),
+            (Key::Equals, Some(true)),
+            (Key::Minus, Some(false)),
+            (Key::Num0, None),
+        ] {
+            if pressed(Modifiers::COMMAND, key) {
+                self.change_zoom(larger);
+            }
+        }
         for (modifiers, key, action) in [
             (shift, Key::S, ContextAction::Screenshot),
             (Modifiers::COMMAND, Key::S, ContextAction::SavePage),
@@ -349,6 +425,24 @@ impl BrowserApp {
         }
         if pressed(Modifiers::COMMAND, Key::R) || pressed(Modifiers::NONE, Key::F5) {
             self.engine.reload();
+        }
+    }
+
+    fn zoom_with_wheel(&mut self, ctx: &egui::Context) {
+        let events = ctx.input(|i| i.events.clone());
+        for event in events.iter().filter(|event| is_zoom(event)) {
+            let egui::Event::MouseWheel { unit, delta, .. } = event else {
+                continue;
+            };
+            // A wheel turns by steps, while a touchpad sends many small moves.
+            self.zoom_scroll += match unit {
+                egui::MouseWheelUnit::Point => delta.y,
+                _ => delta.y.signum() * ZOOM_SCROLL,
+            };
+            if self.zoom_scroll.abs() >= ZOOM_SCROLL {
+                self.change_zoom(Some(self.zoom_scroll > 0.0));
+                self.zoom_scroll = 0.0;
+            }
         }
     }
 
@@ -395,7 +489,9 @@ impl BrowserApp {
             self.engine.poll();
         }
         self.handle_requests(ui.ctx());
+        self.apply_settings(ui.ctx());
         self.navigation_shortcuts(ui.ctx());
+        self.zoom_with_wheel(ui.ctx());
         self.tab_strip(ui);
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::CentralPanel::default()
@@ -542,7 +638,8 @@ impl BrowserApp {
         // ignores the choice as soon as the element loses the focus.
         let list_open =
             self.select_popup.is_some() || self.menu_popup.is_some() || self.settings_open;
-        let dialog_open = self.dialog.is_some();
+        // The panel has text fields: the page must not take the focus from them.
+        let dialog_open = self.dialog.is_some() || self.settings_open;
         let pressed_on_page = ui.input(|i| {
             i.events.iter().any(|event| {
                 matches!(event, egui::Event::PointerButton { pos, pressed, .. }
@@ -571,6 +668,7 @@ impl BrowserApp {
         // The page still gets the release of what was pressed before the list appeared.
         let events = ui.input(|i| {
             let mut events = i.events.clone();
+            events.retain(|event| !is_zoom(event));
             if list_open || dialog_open {
                 events.retain(|event| {
                     let popup = self.menu_popup.as_ref();
@@ -622,6 +720,11 @@ fn displayed_address(url: String) -> String {
     }
 }
 
+/// Turning the wheel with Ctrl changes the zoom instead of scrolling.
+fn is_zoom(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::MouseWheel { modifiers, .. } if modifiers.command)
+}
+
 fn is_release(event: &egui::Event) -> bool {
     matches!(
         event,
@@ -667,6 +770,9 @@ mod tests {
         menu: Option<Rc<ContextMenu>>,
         menu_choice: Option<Option<ContextAction>>,
         navigation: Vec<&'static str>,
+        zoom: f32,
+        dark: bool,
+        cache_cleared: bool,
         actions: Vec<ContextAction>,
         requests: Vec<EngineRequest>,
         dialog: Option<Rc<Dialog>>,
@@ -741,6 +847,21 @@ mod tests {
         }
         fn resize(&mut self, _width: u32, _height: u32) {}
         fn set_scale_factor(&mut self, _scale: f32) {}
+        fn zoom(&self) -> f32 {
+            self.0.borrow().zoom
+        }
+        fn set_zoom(&mut self, zoom: f32) {
+            self.0.borrow_mut().zoom = zoom;
+        }
+        fn set_default_zoom(&mut self, zoom: f32) {
+            self.0.borrow_mut().zoom = zoom;
+        }
+        fn set_dark(&mut self, dark: bool) {
+            self.0.borrow_mut().dark = dark;
+        }
+        fn clear_cache(&mut self) {
+            self.0.borrow_mut().cache_cleared = true;
+        }
         fn set_focused(&mut self, focused: bool) {
             let mut log = self.0.borrow_mut();
             log.lost_focus |= log.focused && !focused;
@@ -1386,6 +1507,81 @@ mod tests {
         );
         assert_eq!(harness.app.store.load(), harness.app.settings);
         std::fs::remove_dir_all(directory).expect("clean up");
+    }
+
+    #[test]
+    fn settings_apply_right_away() {
+        let mut harness = Harness::new();
+        assert_eq!(harness.log.borrow().zoom, 1.0);
+        let button = harness.position_of(SETTINGS_ICON);
+        harness.click(button.x, button.y);
+        harness.frame(vec![]);
+
+        let dark = harness.position_of("Dark");
+        harness.click(dark.x, dark.y);
+        harness.frame(vec![]);
+        assert!(harness.log.borrow().dark);
+        let clear = harness.position_of("Clear cached files");
+        harness.click(clear.x, clear.y);
+        assert!(harness.log.borrow().cache_cleared);
+
+        // The page must not take the focus from the text fields.
+        let start_page = harness.position_of("Blank page");
+        harness.click(start_page.x, start_page.y);
+        harness.frame(vec![egui::Event::Text("two words".to_owned())]);
+        assert_eq!(harness.app.settings.start_page, "two words");
+        assert!(harness.text().contains("This is not an address"));
+        assert!(!harness.log.borrow().focused);
+
+        harness.app.settings.zoom = 150;
+        harness.frame(vec![]);
+        assert_eq!(harness.log.borrow().zoom, 1.5);
+    }
+
+    #[test]
+    fn zoom_has_the_usual_shortcuts() {
+        let mut harness = Harness::new();
+        harness.click(700.0, 500.0);
+        harness.log.borrow_mut().input.clear();
+        let zoom = |harness: &Harness| harness.log.borrow().zoom;
+        harness.press_with(egui::Key::Plus, egui::Modifiers::COMMAND);
+        assert_eq!(zoom(&harness), 1.1);
+        harness.press_with(egui::Key::Num0, egui::Modifiers::COMMAND);
+        assert_eq!(zoom(&harness), 1.0);
+        harness.press_with(egui::Key::Minus, egui::Modifiers::COMMAND);
+        assert_eq!(zoom(&harness), 0.9);
+
+        let wheel = |modifiers| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers,
+        };
+        harness.frame(vec![wheel(egui::Modifiers::COMMAND)]);
+        assert_eq!(zoom(&harness), 1.0);
+        let scrolls = |harness: &Harness| {
+            let log = harness.log.borrow();
+            let is_wheel = |event: &&InputEvent| matches!(event, InputEvent::Wheel { .. });
+            log.input.iter().filter(is_wheel).count()
+        };
+        assert_eq!(scrolls(&harness), 0);
+        harness.frame(vec![wheel(egui::Modifiers::NONE)]);
+        assert_eq!(scrolls(&harness), 1);
+        assert_eq!(harness.log.borrow_mut().take_pressed_keys(), []);
+    }
+
+    #[test]
+    fn files_go_to_the_chosen_directory() {
+        let mut harness = Harness::new();
+        harness.app.downloads = Some(PathBuf::from("default"));
+        let default = harness.app.downloads.clone();
+        assert_eq!(harness.app.save_directory(), default);
+        harness.app.settings.downloads = "relative".to_owned();
+        assert_eq!(harness.app.save_directory(), default);
+        let chosen = std::env::temp_dir();
+        harness.app.settings.downloads = format!(" {} ", chosen.display());
+        assert_eq!(harness.app.save_directory(), Some(chosen));
     }
 
     #[test]
