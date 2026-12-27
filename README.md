@@ -37,6 +37,7 @@ Powered by the [Servo](https://servo.org/) engine and [egui](https://github.com/
 - Page messages (`alert`, `confirm`, `prompt`) that cannot be mistaken for the browser's own
 - Settings: search engine, start page, light or dark theme, default zoom, downloads folder
 - Disk cache, for faster repeat visits
+- Stays signed in to sites, with encrypted cookies (Windows only for now)
 - Copy, cut and paste (pasting is not available on Linux yet)
 - HiDPI screens
 

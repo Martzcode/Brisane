@@ -11,6 +11,7 @@ const START_PAGE: &str = "start_page";
 const THEME: &str = "theme";
 const ZOOM: &str = "zoom";
 const DOWNLOADS: &str = "downloads";
+const KEEP_COOKIES: &str = "keep_cookies";
 
 /// Zoom levels to choose from, in percent.
 pub const ZOOM_LEVELS: [u16; 14] = [
@@ -60,6 +61,8 @@ pub struct Settings {
     pub zoom: u16,
     /// Where to save files. Default directory if empty.
     pub downloads: String,
+    /// Stay signed in to sites after closing Brisane.
+    pub keep_cookies: bool,
 }
 
 impl Default for Settings {
@@ -70,6 +73,7 @@ impl Default for Settings {
             theme: Theme::default(),
             zoom: NORMAL_ZOOM,
             downloads: String::new(),
+            keep_cookies: true,
         }
     }
 }
@@ -99,6 +103,8 @@ impl Settings {
                     settings.zoom = zoom.unwrap_or(NORMAL_ZOOM);
                 }
                 DOWNLOADS => settings.downloads = value.to_owned(),
+                // If in doubt, keep nothing.
+                KEEP_COOKIES => settings.keep_cookies = value == "yes",
                 _ => {}
             }
         }
@@ -114,6 +120,7 @@ impl Settings {
             line(THEME, &self.theme.name().to_lowercase()),
             line(ZOOM, &self.zoom.to_string()),
             line(DOWNLOADS, &self.downloads),
+            line(KEEP_COOKIES, if self.keep_cookies { "yes" } else { "no" }),
         ]
         .concat()
     }
@@ -165,6 +172,7 @@ mod tests {
                 theme: Theme::Dark,
                 zoom: 125,
                 downloads: "C:\\My files = here".to_owned(),
+                keep_cookies: false,
             };
             store.save(&settings).expect("save");
             assert_eq!(store.load(), settings);

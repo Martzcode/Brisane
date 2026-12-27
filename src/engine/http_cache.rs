@@ -83,7 +83,7 @@ fn remove_database(database: &Path) -> io::Result<()> {
 
 /// The cache tells which sites were visited: keep it from the other users of the machine. On
 /// Windows, the profile of the user is already private.
-fn create_private_directory(directory: &Path) -> io::Result<()> {
+pub(super) fn create_private_directory(directory: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]

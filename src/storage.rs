@@ -22,6 +22,20 @@ pub fn config_dir() -> Option<PathBuf> {
     }
 }
 
+/// Directory for what sites store, such as the cookies. Not copied to the other computers of the
+/// user, unlike the preferences.
+pub fn data_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        Some(variable("LOCALAPPDATA")?.join("Brisane").join("data"))
+    } else if cfg!(target_os = "macos") {
+        Some(variable("HOME")?.join("Library/Application Support/Brisane"))
+    } else {
+        variable("XDG_DATA_HOME")
+            .or_else(|| Some(variable("HOME")?.join(".local/share")))
+            .map(|directory| directory.join("brisane"))
+    }
+}
+
 /// Directory for data that can be deleted at any time. `None` if the system does not tell where the
 /// profile of the user is.
 pub fn cache_dir() -> Option<PathBuf> {

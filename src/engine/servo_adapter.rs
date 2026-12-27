@@ -2,7 +2,7 @@
 //! types.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -11,17 +11,18 @@ use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use servo::{
-    Code, ContextMenuAction, ContextMenuElementInformationFlags, CreateNewWebViewRequest,
-    DeviceIntRect, DeviceIntSize, DevicePoint, EmbedderControl, EmbedderControlId, JSValue,
-    JavaScriptEvaluationError, KeyState, KeyboardEvent, LoadStatus, Location, MouseButtonAction,
-    MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NamedKey, NavigationRequest,
-    Preferences, RenderingContext, SelectElement, SelectElementOption,
+    Code, ContextMenuAction, ContextMenuElementInformationFlags, CookieSource,
+    CreateNewWebViewRequest, DeviceIntRect, DeviceIntSize, DevicePoint, EmbedderControl,
+    EmbedderControlId, JSValue, JavaScriptEvaluationError, KeyState, KeyboardEvent, LoadStatus,
+    Location, MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent,
+    NamedKey, NavigationRequest, Preferences, RenderingContext, SelectElement, SelectElementOption,
     SelectElementOptionOrOptgroup, Servo, ServoBuilder, SimpleDialog, SoftwareRenderingContext,
-    WebResourceLoad, WebView, WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint, WheelDelta,
-    WheelEvent, WheelMode,
+    StorageType, WebResourceLoad, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
+    WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
 use url::{Host, Url};
 
+use super::cookies::{CookieFile, CookieKey, Cookies, SavedCookie};
 use super::http_cache::HttpCacheFiles;
 use super::servo_fetch::{self, Fetch, FetchKind, Fetched};
 use super::{
@@ -30,7 +31,7 @@ use super::{
     PageState, Point, Security, SelectItem, SelectMenu, SelectOption, Tab, TabId, Waker, WebEngine,
     validate_url,
 };
-use crate::{downloads, lifeline};
+use crate::{downloads, lifeline, secret};
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
 /// Files are stored uncompressed: a single site can take tens of megabytes.
@@ -76,6 +77,31 @@ impl WakeState {
         let _ = self
             .changed
             .wait_timeout_while(pending, timeout, |pending| !*pending);
+    }
+}
+
+/// Hosts that may have set cookies, with the paths that were requested. Servo only gives the cookies
+/// of a given address.
+#[derive(Default)]
+struct Contacted {
+    hosts: HashMap<String, BTreeSet<String>>,
+}
+
+/// Most cookies are for the whole site: this is enough for the few others.
+const PATHS_PER_HOST: usize = 32;
+
+impl Contacted {
+    fn add(&mut self, url: &Url) {
+        let Some(host) = url.host_str() else { return };
+        if !self.hosts.contains_key(host) {
+            self.hosts.insert(host.to_owned(), BTreeSet::new());
+        }
+        if let Some(paths) = self.hosts.get_mut(host)
+            && paths.len() < PATHS_PER_HOST
+            && !paths.contains(url.path())
+        {
+            paths.insert(url.path().to_owned());
+        }
     }
 }
 
@@ -204,6 +230,7 @@ struct Shared {
     requests: RefCell<VecDeque<EngineRequest>>,
     /// Origins whose certificate was refused at least once since startup.
     bad_certificates: RefCell<HashSet<String>>,
+    contacted: RefCell<Contacted>,
 }
 
 struct Delegate {
@@ -342,6 +369,8 @@ impl WebViewDelegate for Delegate {
     }
 
     fn load_web_resource(&self, _webview: WebView, load: WebResourceLoad) {
+        let url = load.request().url.as_url();
+        self.shared.contacted.borrow_mut().add(url);
         let source = self.source.borrow();
         if let Some(source) = &*source
             && load.request().is_for_main_frame
@@ -727,12 +756,21 @@ fn to_servo_event(event: InputEvent) -> servo::InputEvent {
     }
 }
 
+/// Secure address, as it gets every cookie.
+fn cookie_url(host: &str, path: &str) -> Option<Url> {
+    let mut url = Url::parse(&format!("https://{host}/")).ok()?;
+    url.set_path(path);
+    Some(url)
+}
+
 /// [`WebEngine`] backed by Servo, rendering offscreen with the software renderer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServoOptions {
     /// Keeps downloaded files in this directory, so that sites load faster the next time Brisane is
     /// started. Works without it if it cannot be used, for example by a second instance.
     pub cache: Option<PathBuf>,
+    /// Keeps the cookies in this directory, encrypted. Ignored on systems where they cannot be.
+    pub cookies: Option<PathBuf>,
     /// Runs each site in its own process, so that a crash only takes down its pages. The program
     /// has to call [`run_content_process_if_asked`] first thing.
     pub isolated: bool,
@@ -746,6 +784,7 @@ pub struct ServoEngine {
     default_zoom: f32,
     theme: servo::Theme,
     http_cache: Option<HttpCacheFiles>,
+    cookies: Option<CookieFile>,
     wake: Arc<WakeState>,
     shared: Rc<Shared>,
     /// Never empty.
@@ -1066,7 +1105,97 @@ impl ServoEngine {
                 None
             })
         });
-        Self::start(cache, options.isolated)
+        let mut engine = Self::start(cache, options.isolated)?;
+        if let Some(directory) = options.cookies.as_deref().filter(|_| secret::AVAILABLE) {
+            match CookieFile::open(directory) {
+                Ok(file) => {
+                    engine.restore_cookies(file.known());
+                    engine.cookies = Some(file);
+                }
+                Err(error) => eprintln!("brisane: cannot keep the cookies: {error}"),
+            }
+        }
+        Ok(engine)
+    }
+
+    fn restore_cookies(&self, cookies: &Cookies) {
+        let site_data = self.servo.site_data_manager();
+        for (key, saved) in cookies {
+            let Some(url) = cookie_url(&key.domain, &key.path) else {
+                continue;
+            };
+            // Servo checks them again, as if the site had just sent them.
+            if let Ok(cookie) = saved.text.parse() {
+                site_data.set_cookie_for_url(url, cookie, None);
+            }
+        }
+    }
+
+    /// Cookies to keep, which are the ones with an expiry date: sites expect the others to
+    /// disappear when the browser is closed.
+    fn lasting_cookies(&self) -> Cookies {
+        let site_data = self.servo.site_data_manager();
+        let sites: HashSet<String> = site_data
+            .site_data(StorageType::Cookies)
+            .iter()
+            .map(|site| site.name())
+            .collect();
+        let has_cookies = |host: &str| {
+            let mut parents = std::iter::successors(Some(host), |host| {
+                host.split_once('.').map(|(_, parent)| parent)
+            });
+            parents.any(|parent| sites.contains(parent))
+        };
+
+        let contacted = self.shared.contacted.borrow();
+        let mut addresses: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for (host, paths) in &contacted.hosts {
+            addresses.insert((host, "/"));
+            addresses.extend(paths.iter().map(|path| (host.as_str(), path.as_str())));
+        }
+        if let Some(file) = &self.cookies {
+            let known = file.known().keys();
+            addresses.extend(known.map(|key| (key.domain.as_str(), key.path.as_str())));
+        }
+
+        let mut cookies = Cookies::new();
+        for (host, path) in addresses {
+            let Some(url) = cookie_url(host, path).filter(|_| has_cookies(host)) else {
+                continue;
+            };
+            for mut cookie in site_data.cookies_for_url(url, CookieSource::HTTP) {
+                let (Some(domain), Some(path)) = (cookie.domain(), cookie.path()) else {
+                    continue;
+                };
+                let key = CookieKey {
+                    domain: domain.to_owned(),
+                    path: path.to_owned(),
+                    name: cookie.name().to_owned(),
+                };
+                if cookie.expires_datetime().is_none() || cookies.contains_key(&key) {
+                    continue;
+                }
+                // Servo does not tell whether the site allowed its subdomains to have this cookie.
+                // They must not get it later if they do not have it now.
+                let host_only =
+                    !cookie_url(&format!("brisane-check.{domain}"), path).is_some_and(|url| {
+                        let others = site_data.cookies_for_url(url, CookieSource::HTTP);
+                        others.iter().any(|other| {
+                            other.name() == key.name
+                                && other.domain() == Some(&key.domain)
+                                && other.path() == Some(&key.path)
+                        })
+                    });
+                if host_only {
+                    cookie.unset_domain();
+                }
+                // Relative to the time it was received: only the date still makes sense.
+                cookie.set_max_age(None);
+                let text = cookie.to_string();
+                cookies.insert(key, SavedCookie { host_only, text });
+            }
+        }
+        cookies
     }
 
     fn start(http_cache: Option<HttpCacheFiles>, isolated: bool) -> Result<Self, EngineError> {
@@ -1113,6 +1242,7 @@ impl ServoEngine {
             last_action: Cell::default(),
             requests: RefCell::default(),
             bad_certificates: RefCell::default(),
+            contacted: RefCell::default(),
         });
         let delegate = Rc::new(Delegate::new(shared.clone()));
         let webview = WebViewBuilder::new(&servo, rendering_context.clone())
@@ -1136,6 +1266,7 @@ impl ServoEngine {
             default_zoom: 1.0,
             theme: servo::Theme::Light,
             http_cache,
+            cookies: None,
             wake,
             shared,
             tabs: vec![ServoTab {
@@ -1297,6 +1428,30 @@ impl WebEngine for ServoEngine {
             let message = format!("The cache was not fully cleared: {error}");
             self.request(EngineRequest::Report(message));
         }
+    }
+
+    fn can_keep_cookies(&self) -> bool {
+        self.cookies.is_some()
+    }
+
+    fn keep_cookies(&mut self, keep: bool) -> Result<(), EngineError> {
+        if self.cookies.is_none() {
+            return Ok(());
+        }
+        let current = keep.then(|| self.lasting_cookies());
+        let Some(file) = &mut self.cookies else {
+            return Ok(());
+        };
+        let result = match current {
+            Some(current) => file.save(current),
+            None => file.remove(),
+        };
+        result.map_err(|error| EngineError::Backend(error.to_string()))
+    }
+
+    fn clear_cookies(&mut self) -> Result<(), EngineError> {
+        self.servo.site_data_manager().clear_cookies(None);
+        self.keep_cookies(false)
     }
 
     fn set_focused(&mut self, focused: bool) {

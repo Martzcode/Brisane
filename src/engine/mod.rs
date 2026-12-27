@@ -5,6 +5,7 @@
 //! be replaced by writing a new adapter.
 
 mod context_menu;
+mod cookies;
 mod cursor;
 mod dialog;
 mod http_cache;
@@ -148,6 +149,13 @@ pub trait WebEngine {
     fn set_dark(&mut self, dark: bool);
     /// Forgets every downloaded file, in memory and on disk.
     fn clear_cache(&mut self);
+    /// Whether cookies can be kept after closing the window.
+    fn can_keep_cookies(&self) -> bool;
+    /// Saves the cookies for the next start, or removes the saved ones. The current ones stay in
+    /// both cases. To be called regularly, and before the end.
+    fn keep_cookies(&mut self, keep: bool) -> Result<(), EngineError>;
+    /// Forgets the cookies of every site, including the saved ones.
+    fn clear_cookies(&mut self) -> Result<(), EngineError>;
     /// Tells the page whether it receives keyboard input.
     fn set_focused(&mut self, focused: bool);
     /// Forwards a user input to the page.

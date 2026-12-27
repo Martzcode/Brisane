@@ -13,6 +13,7 @@ const WIDTH: f32 = 300.0;
 pub(super) struct PanelOutcome {
     pub open: bool,
     pub clear_cache: bool,
+    pub clear_cookies: bool,
 }
 
 /// Lets the user change `settings`. `downloads` is the directory used when none is chosen.
@@ -21,13 +22,16 @@ pub(super) fn show(
     page: egui::Rect,
     settings: &mut Settings,
     downloads: Option<&Path>,
+    can_keep_cookies: bool,
 ) -> PanelOutcome {
+    let mut clear_cookies = false;
     let mut clear_cache = false;
     let area = egui::Area::new(egui::Id::unique("settings"))
         .order(egui::Order::Foreground)
         .pivot(egui::Align2::RIGHT_TOP)
         .fixed_pos(page.right_top() + egui::vec2(-8.0, 4.0))
         .constrain_to(page)
+        .default_height(page.height())
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style())
                 .inner_margin(12.0)
@@ -43,10 +47,22 @@ pub(super) fn show(
                             zoom(ui, settings);
                             downloads_directory(ui, settings, downloads);
                             title(ui, "Privacy");
-                            clear_cache = ui
-                                .button("Clear cached files")
-                                .on_hover_text("Sites will take longer to load the next time.")
-                                .clicked();
+                            if can_keep_cookies {
+                                ui.checkbox(&mut settings.keep_cookies, "Stay signed in to sites")
+                                    .on_hover_text(
+                                        "Keeps the cookies, encrypted, after closing Brisane.",
+                                    );
+                            }
+                            ui.horizontal(|ui| {
+                                clear_cookies = ui
+                                    .button("Clear cookies")
+                                    .on_hover_text("Signs you out of most sites.")
+                                    .clicked();
+                                clear_cache = ui
+                                    .button("Clear cached files")
+                                    .on_hover_text("Sites will take longer to load the next time.")
+                                    .clicked();
+                            });
                         });
                 });
         });
@@ -61,6 +77,7 @@ pub(super) fn show(
     PanelOutcome {
         open: !is_left,
         clear_cache,
+        clear_cookies,
     }
 }
 
