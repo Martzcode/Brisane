@@ -69,7 +69,17 @@ fn serve_page() -> String {
                 } else {
                     PAGE
                 };
-                let deep = format!("<!DOCTYPE html><title>deep</title>{}", "<div>".repeat(1000));
+                // Without optimizations, the script thread needs more stack for each level on macOS.
+                // This is still more than the 400 levels that used to be too many.
+                let levels = if cfg!(all(target_os = "macos", debug_assertions)) {
+                    500
+                } else {
+                    1000
+                };
+                let deep = format!(
+                    "<!DOCTYPE html><title>deep</title>{}",
+                    "<div>".repeat(levels)
+                );
                 let page = if buf[..read].starts_with(b"GET /deep ") {
                     &deep
                 } else {
