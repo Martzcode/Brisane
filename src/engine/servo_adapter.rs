@@ -30,7 +30,7 @@ use super::{
     PageState, Point, Security, SelectItem, SelectMenu, SelectOption, Tab, TabId, Waker, WebEngine,
     validate_url,
 };
-use crate::{downloads, lifeline, search};
+use crate::{downloads, lifeline};
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
 /// Files are stored uncompressed: a single site can take tens of megabytes.
@@ -905,9 +905,7 @@ impl ServoEngine {
             ContextAction::Screenshot => return self.take_screenshot(),
             ContextAction::Search => {
                 if let Some(text) = selection {
-                    let url = search::search_url(text);
-                    self.open_tab();
-                    self.tabs[self.active].pending_load = Some(url);
+                    self.request(EngineRequest::Search(text.to_owned()));
                 }
                 return;
             }

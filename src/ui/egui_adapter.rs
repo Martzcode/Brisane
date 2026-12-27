@@ -12,10 +12,13 @@ use super::egui_context_menu::{MenuOutcome, MenuPopup};
 use super::egui_dialog::DialogBox;
 use super::egui_input::{InputTranslator, to_cursor_icon};
 use super::egui_select::{SelectOutcome, SelectPopup};
+use super::egui_settings;
 use super::egui_tabs::{self, TabAction};
-use super::{BrowserUi, UiError, normalize_address};
+use super::{BrowserUi, UiError};
 use crate::engine::{ContextAction, EngineRequest, Security, TabId, WebEngine};
-use crate::{downloads, launch, storage};
+use crate::search::SearchEngine;
+use crate::settings::{Settings, SettingsStore};
+use crate::{address, downloads, launch, storage};
 
 /// The engine asks for a repaint when it needs one. This is only a safety net.
 const IDLE_INTERVAL: Duration = Duration::from_millis(250);
@@ -27,6 +30,8 @@ const LOADING_BUDGET: Duration = Duration::from_millis(8);
 const BACK_ICON: &str = "←";
 const FORWARD_ICON: &str = "→";
 const RELOAD_ICON: &str = "↻";
+const SETTINGS_ICON: &str = "≡";
+const SETTINGS_WIDTH: f32 = 24.0;
 
 /// The emoji fonts of egui are left out to keep the binary small, and among the remaining ones
 /// only the monospace font has arrows.
@@ -41,6 +46,7 @@ pub struct EguiUi {
     pub private: bool,
     /// Passed on to the windows opened from this one.
     pub single_process: bool,
+    pub settings: SettingsStore,
 }
 
 impl BrowserUi for EguiUi {
@@ -59,6 +65,8 @@ impl BrowserUi for EguiUi {
                 let mut app = BrowserApp::new(engine);
                 app.private = self.private;
                 app.single_process = self.single_process;
+                app.settings = self.settings.load();
+                app.store = self.settings;
                 Ok(Box::new(app))
             }),
         )
@@ -84,6 +92,9 @@ struct BrowserApp {
     focus_address: bool,
     private: bool,
     single_process: bool,
+    settings: Settings,
+    store: SettingsStore,
+    settings_open: bool,
     downloads: Option<PathBuf>,
     open_window: fn(&launch::Options) -> io::Result<()>,
     /// Message about something that was just done, and when it appeared.
@@ -97,6 +108,9 @@ impl BrowserApp {
             focus_address: false,
             private: false,
             single_process: false,
+            settings: Settings::default(),
+            store: SettingsStore::default(),
+            settings_open: false,
             downloads: storage::downloads_dir(),
             open_window: launch::open_window,
             notice: None,
@@ -139,22 +153,39 @@ impl BrowserApp {
             }
             security_badge(ui, state.security);
 
+            let hint = format!(
+                "Search with {} or enter an address",
+                self.settings.search_engine.name()
+            );
+            let address_width = ui.available_width() - SETTINGS_WIDTH - ui.spacing().item_spacing.x;
             let response = ui.add_sized(
-                [ui.available_width(), 24.0],
-                egui::TextEdit::singleline(&mut self.address).hint_text("Enter an address"),
+                [address_width, 24.0],
+                egui::TextEdit::singleline(&mut self.address).hint_text(hint),
             );
             if std::mem::take(&mut self.focus_address) {
                 response.request_focus();
             }
             self.select_address_on_focus(ui, &response);
-            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                let url = normalize_address(&self.address);
+            let is_validated =
+                response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if is_validated && !self.address.trim().is_empty() {
+                let engine = self.engine_choice();
+                let url = address::resolve(&self.address, engine);
                 self.error = self.engine.load_url(&url).err().map(|e| e.to_string());
+                // Let the user correct a mistake instead of typing everything again.
                 self.focus_page = self.error.is_none();
-            } else if !response.has_focus()
-                && let Some(url) = state.url
-            {
-                self.address = displayed_address(url);
+                self.focus_address = self.error.is_some();
+            } else if !response.has_focus() {
+                self.error = None;
+                if let Some(url) = state.url {
+                    self.address = displayed_address(url);
+                }
+            }
+
+            let button = icon_button(SETTINGS_ICON).selected(self.settings_open);
+            let button = ui.add(button).on_hover_text("Settings");
+            if button.clicked() {
+                self.settings_open = !self.settings_open;
             }
         });
         if let Some(error) = &self.error {
@@ -195,6 +226,28 @@ impl BrowserApp {
         }
     }
 
+    /// Read again each time, as it can be changed from another window.
+    fn engine_choice(&mut self) -> SearchEngine {
+        if self.store.directory.is_some() {
+            self.settings = self.store.load();
+        }
+        self.settings.search_engine
+    }
+
+    fn show_settings(&mut self, ctx: &egui::Context, page: egui::Rect) {
+        if !self.settings_open {
+            return;
+        }
+        let mut settings = self.settings;
+        self.settings_open = egui_settings::show(ctx, page, &mut settings);
+        if settings != self.settings {
+            self.settings = settings;
+            if let Err(error) = self.store.save(settings) {
+                self.notify(format!("Could not save the settings: {error}"));
+            }
+        }
+    }
+
     fn notify(&mut self, message: String) {
         self.notice = Some((message, Instant::now()));
     }
@@ -219,6 +272,13 @@ impl BrowserApp {
                         &image.rgba,
                     ));
                     self.notify("Image copied".to_owned());
+                }
+                EngineRequest::Search(text) => {
+                    let url = self.engine_choice().url(&text);
+                    self.engine.open_tab();
+                    if let Err(error) = self.engine.load_url(url.as_str()) {
+                        self.notify(error.to_string());
+                    }
                 }
                 EngineRequest::Report(message) => self.notify(message),
             }
@@ -394,6 +454,7 @@ impl BrowserApp {
         self.show_select_popup(ui.ctx(), rect, scale);
         self.show_context_menu(ui.ctx(), rect, scale);
         self.show_dialog(ui.ctx(), rect);
+        self.show_settings(ui.ctx(), rect);
         self.show_notice(ui.ctx(), rect);
     }
 
@@ -437,7 +498,7 @@ impl BrowserApp {
         };
         let popup = match self.menu_popup.take() {
             Some(popup) if popup.is_for(&menu) => popup,
-            _ => MenuPopup::new(menu),
+            _ => MenuPopup::new(menu, self.settings.search_engine),
         };
         match self.menu_popup.insert(popup).show(ctx, page, scale) {
             None => return,
@@ -479,7 +540,8 @@ impl BrowserApp {
         // An open list or menu takes over the input. It is drawn over the page, so egui takes the
         // focus away from the page when an option is clicked. Keep it: Servo closes the list and
         // ignores the choice as soon as the element loses the focus.
-        let list_open = self.select_popup.is_some() || self.menu_popup.is_some();
+        let list_open =
+            self.select_popup.is_some() || self.menu_popup.is_some() || self.settings_open;
         let dialog_open = self.dialog.is_some();
         let pressed_on_page = ui.input(|i| {
             i.events.iter().any(|event| {
@@ -664,6 +726,7 @@ mod tests {
             log.active = 0;
         }
         fn load_url(&mut self, url: &str) -> Result<(), EngineError> {
+            crate::engine::validate_url(url)?;
             self.0.borrow_mut().loaded.push(url.to_owned());
             Ok(())
         }
@@ -1248,9 +1311,100 @@ mod tests {
     }
 
     #[test]
+    fn text_that_is_not_an_address_is_searched_for() {
+        let mut harness = Harness::new();
+        harness.click(700.0, TOOLBAR);
+        harness.press(egui::Key::Enter);
+        assert!(harness.log.borrow().loaded.is_empty());
+
+        harness.click(700.0, TOOLBAR);
+        harness.frame(vec![egui::Event::Text("two words".to_owned())]);
+        harness.press(egui::Key::Enter);
+        let search = "https://duckduckgo.com/?q=two+words";
+        assert_eq!(harness.log.borrow().loaded, [search]);
+    }
+
+    #[test]
+    fn an_invalid_address_can_be_corrected() {
+        let mut harness = Harness::new();
+        harness.click(700.0, TOOLBAR);
+        harness.frame(vec![egui::Event::Text("htp://example.com".to_owned())]);
+        harness.press(egui::Key::Enter);
+        harness.frame(vec![]);
+        assert!(harness.text().contains("not allowed"));
+        assert_eq!(harness.app.address, "htp://example.com");
+
+        // The bar still has the focus: no need to click again.
+        harness.frame(vec![egui::Event::Text("example.com".to_owned())]);
+        harness.press(egui::Key::Enter);
+        assert_eq!(harness.log.borrow().loaded, ["https://example.com"]);
+        assert!(!harness.text().contains("not allowed"));
+
+        // The message goes away with the text it was about.
+        harness.click(700.0, TOOLBAR);
+        harness.frame(vec![egui::Event::Text("htp://".to_owned())]);
+        harness.press(egui::Key::Enter);
+        harness.click(700.0, 500.0);
+        assert!(!harness.text().contains("not allowed"));
+    }
+
+    #[test]
+    fn the_search_engine_can_be_changed() {
+        let directory = std::env::temp_dir().join(format!("brisane-panel-{}", std::process::id()));
+        let mut harness = Harness::new();
+        harness.app.store.directory = Some(directory.clone());
+        let button = harness.position_of(SETTINGS_ICON);
+        harness.click(button.x, button.y);
+        harness.frame(vec![]);
+        let google = harness.position_of("Google");
+        harness.click(google.x, google.y);
+        // The page does not receive the clicks, and one outside the panel closes it.
+        assert!(harness.app.settings_open);
+        harness.click(100.0, 500.0);
+        assert!(!harness.app.settings_open);
+        assert!(
+            harness
+                .log
+                .borrow()
+                .input
+                .iter()
+                .all(|event| { !matches!(event, InputEvent::MouseButton { pressed: true, .. }) })
+        );
+
+        harness.click(400.0, TOOLBAR);
+        harness.frame(vec![egui::Event::Text("two words".to_owned())]);
+        harness.press(egui::Key::Enter);
+        let request = EngineRequest::Search("selected".to_owned());
+        harness.log.borrow_mut().requests.push(request);
+        harness.frame(vec![]);
+        assert_eq!(
+            harness.log.borrow().loaded,
+            [
+                "https://www.google.com/search?q=two+words",
+                "https://www.google.com/search?q=selected"
+            ]
+        );
+        assert_eq!(harness.app.store.load(), harness.app.settings);
+        std::fs::remove_dir_all(directory).expect("clean up");
+    }
+
+    #[test]
+    fn the_settings_button_closes_the_panel_too() {
+        let mut harness = Harness::new();
+        let button = harness.position_of(SETTINGS_ICON);
+        harness.click(button.x, button.y);
+        assert!(harness.app.settings_open);
+        harness.click(button.x, button.y);
+        assert!(!harness.app.settings_open);
+        harness.click(button.x, button.y);
+        harness.press(egui::Key::Escape);
+        assert!(!harness.app.settings_open);
+    }
+
+    #[test]
     fn toolbar_icons_exist_in_the_bundled_fonts() {
         let harness = Harness::new();
-        for icon in [BACK_ICON, FORWARD_ICON, RELOAD_ICON] {
+        for icon in [BACK_ICON, FORWARD_ICON, RELOAD_ICON, SETTINGS_ICON] {
             let font = egui::FontId::monospace(14.0);
             assert!(
                 harness.ctx.fonts_mut(|f| f.has_glyphs(&font, icon)),

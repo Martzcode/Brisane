@@ -1,13 +1,43 @@
+// Windows would otherwise open a console next to the window. Kept in debug builds, for the logs.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use brisane::address;
 use brisane::engine::{ServoEngine, ServoOptions, WebEngine};
 use brisane::launch::Options;
-use brisane::ui::{BrowserUi, EguiUi, normalize_address};
+use brisane::settings::SettingsStore;
+use brisane::ui::{BrowserUi, EguiUi};
 
 fn main() {
     brisane::engine::run_content_process_if_asked();
     if let Err(error) = run() {
         eprintln!("brisane: {error}");
+        show_error(&error.to_string());
         std::process::exit(1);
     }
+}
+
+/// Without a console, the message above would be lost and nothing would seem to happen.
+fn show_error(message: &str) {
+    #[cfg(all(windows, not(debug_assertions)))]
+    {
+        use std::ptr::null_mut;
+        const MB_ICONERROR: u32 = 0x10;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MessageBoxW(
+                owner: *mut std::ffi::c_void,
+                text: *const u16,
+                title: *const u16,
+                kind: u32,
+            ) -> i32;
+        }
+        let encode = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
+        let (text, title) = (encode(message), encode("Brisane"));
+        // SAFETY: both texts end with a zero and outlive the call, and no owner is required.
+        unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR) };
+    }
+    #[cfg(not(all(windows, not(debug_assertions))))]
+    let _ = message;
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -18,12 +48,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         cache,
         isolated: !options.single_process,
     })?;
+    let store = SettingsStore {
+        directory: brisane::storage::config_dir(),
+    };
+    let settings = store.load();
     if let Some(url) = &options.url {
-        engine.load_url(&normalize_address(url))?;
+        engine.load_url(&address::resolve(url, settings.search_engine))?;
     }
     let ui = EguiUi {
         private: options.private,
         single_process: options.single_process,
+        settings: store,
     };
     Box::new(ui).run(Box::new(engine))?;
     Ok(())
