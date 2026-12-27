@@ -54,6 +54,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let settings = store.load();
     if let Some(url) = &options.url {
         engine.load_url(&address::resolve(url, settings.search_engine))?;
+    } else if let Some(url) = address::parse(&settings.start_page) {
+        // A mistake in the settings must not prevent from fixing them.
+        if let Err(error) = engine.load_url(&url) {
+            eprintln!("brisane: cannot open the start page: {error}");
+        }
     }
     let ui = EguiUi {
         private: options.private,

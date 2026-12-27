@@ -139,6 +139,15 @@ pub trait WebEngine {
     /// Sets how many physical pixels make up one logical pixel (2.0 on most HiDPI screens).
     /// Values that are not finite and positive are ignored.
     fn set_scale_factor(&mut self, scale: f32);
+    /// Zoom of the active tab: 1.0 is the normal size.
+    fn zoom(&self) -> f32;
+    fn set_zoom(&mut self, zoom: f32);
+    /// Zoom of every tab, including the ones to come.
+    fn set_default_zoom(&mut self, zoom: f32);
+    /// Tells pages whether the user prefers dark colors. Not all of them have some.
+    fn set_dark(&mut self, dark: bool);
+    /// Forgets every downloaded file, in memory and on disk.
+    fn clear_cache(&mut self);
     /// Tells the page whether it receives keyboard input.
     fn set_focused(&mut self, focused: bool);
     /// Forwards a user input to the page.

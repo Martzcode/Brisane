@@ -35,6 +35,7 @@ Powered by the [Servo](https://servo.org/) engine and [egui](https://github.com/
 - Full context menu: save pages, links and images, take screenshots, view the source, search the web for the selected text
 - Private windows, which keep nothing on disk
 - Page messages (`alert`, `confirm`, `prompt`) that cannot be mistaken for the browser's own
+- Settings: search engine, start page, light or dark theme, default zoom, downloads folder
 - Disk cache, for faster repeat visits
 - Copy, cut and paste (pasting is not available on Linux yet)
 - HiDPI screens
