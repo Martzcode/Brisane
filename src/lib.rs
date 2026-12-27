@@ -6,6 +6,7 @@ pub mod engine;
 pub mod launch;
 mod lifeline;
 pub mod search;
+mod secret;
 pub mod settings;
 pub mod storage;
 pub mod ui;

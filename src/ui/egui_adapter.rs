@@ -24,6 +24,7 @@ use crate::{address, downloads, launch, storage};
 const IDLE_INTERVAL: Duration = Duration::from_millis(250);
 /// Distance to scroll with a touchpad to change the zoom by one level.
 const ZOOM_SCROLL: f32 = 50.0;
+const COOKIES_INTERVAL: Duration = Duration::from_secs(60);
 const NOTICE_DURATION: Duration = Duration::from_secs(6);
 /// Time given to the engine in each frame while a page loads. Leaves enough of the usual 16 ms to
 /// draw the interface.
@@ -102,6 +103,8 @@ struct BrowserApp {
     dark: Option<bool>,
     /// Distance scrolled with a touchpad since the last change of zoom.
     zoom_scroll: f32,
+    cookies_saved: Instant,
+    cookies_failed: bool,
     downloads: Option<PathBuf>,
     open_window: fn(&launch::Options) -> io::Result<()>,
     /// Message about something that was just done, and when it appeared.
@@ -121,6 +124,8 @@ impl BrowserApp {
             applied: None,
             dark: None,
             zoom_scroll: 0.0,
+            cookies_saved: Instant::now(),
+            cookies_failed: false,
             downloads: storage::downloads_dir(),
             open_window: launch::open_window,
             notice: None,
@@ -267,10 +272,33 @@ impl BrowserApp {
             self.engine
                 .set_default_zoom(f32::from(self.settings.zoom) / 100.0);
         }
+        if is_new(|old, new| old.keep_cookies != new.keep_cookies) {
+            self.keep_cookies();
+        }
         // The one of the system can change at any time.
         let dark = ctx.theme() == egui::Theme::Dark;
         if self.dark.replace(dark) != Some(dark) {
             self.engine.set_dark(dark);
+        }
+    }
+
+    /// Now and then, in case Brisane does not end normally.
+    fn save_cookies(&mut self) {
+        if self.cookies_saved.elapsed() >= COOKIES_INTERVAL {
+            // Another window may have been told to stop keeping them.
+            self.engine_choice();
+            self.keep_cookies();
+        }
+    }
+
+    fn keep_cookies(&mut self) {
+        self.cookies_saved = Instant::now();
+        let result = self.engine.keep_cookies(self.settings.keep_cookies);
+        // Once is enough: it would fail again each time.
+        if let Err(error) = result
+            && !std::mem::replace(&mut self.cookies_failed, true)
+        {
+            self.notify(format!("Could not save the cookies: {error}"));
         }
     }
 
@@ -300,11 +328,24 @@ impl BrowserApp {
         }
         let mut settings = self.settings.clone();
         let default = self.downloads.as_deref();
-        let outcome = egui_settings::show(ctx, page, &mut settings, default);
+        let outcome = egui_settings::show(
+            ctx,
+            page,
+            &mut settings,
+            default,
+            self.engine.can_keep_cookies(),
+        );
         self.settings_open = outcome.open;
         if outcome.clear_cache {
             self.engine.clear_cache();
             self.notify("Cached files cleared".to_owned());
+        }
+        if outcome.clear_cookies {
+            let message = match self.engine.clear_cookies() {
+                Ok(()) => "Cookies cleared".to_owned(),
+                Err(error) => format!("Could not clear the cookies: {error}"),
+            };
+            self.notify(message);
         }
         if settings != self.settings {
             self.settings = settings;
@@ -489,6 +530,7 @@ impl BrowserApp {
             self.engine.poll();
         }
         self.handle_requests(ui.ctx());
+        self.save_cookies();
         self.apply_settings(ui.ctx());
         self.navigation_shortcuts(ui.ctx());
         self.zoom_with_wheel(ui.ctx());
@@ -739,6 +781,11 @@ impl eframe::App for BrowserApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.engine_choice();
+        self.keep_cookies();
+    }
 }
 
 #[cfg(test)]
@@ -773,6 +820,8 @@ mod tests {
         zoom: f32,
         dark: bool,
         cache_cleared: bool,
+        cookies_kept: Vec<bool>,
+        cookies_cleared: bool,
         actions: Vec<ContextAction>,
         requests: Vec<EngineRequest>,
         dialog: Option<Rc<Dialog>>,
@@ -861,6 +910,17 @@ mod tests {
         }
         fn clear_cache(&mut self) {
             self.0.borrow_mut().cache_cleared = true;
+        }
+        fn can_keep_cookies(&self) -> bool {
+            true
+        }
+        fn keep_cookies(&mut self, keep: bool) -> Result<(), EngineError> {
+            self.0.borrow_mut().cookies_kept.push(keep);
+            Ok(())
+        }
+        fn clear_cookies(&mut self) -> Result<(), EngineError> {
+            self.0.borrow_mut().cookies_cleared = true;
+            Ok(())
         }
         fn set_focused(&mut self, focused: bool) {
             let mut log = self.0.borrow_mut();
@@ -1536,6 +1596,28 @@ mod tests {
         harness.app.settings.zoom = 150;
         harness.frame(vec![]);
         assert_eq!(harness.log.borrow().zoom, 1.5);
+    }
+
+    #[test]
+    fn cookies_are_kept_unless_told_otherwise() {
+        let mut harness = Harness::new();
+        harness.log.borrow_mut().cookies_kept.clear();
+        harness.app.cookies_saved -= COOKIES_INTERVAL;
+        harness.frame(vec![]);
+        harness.frame(vec![]);
+        assert_eq!(harness.log.borrow().cookies_kept, [true]);
+
+        let button = harness.position_of(SETTINGS_ICON);
+        harness.click(button.x, button.y);
+        harness.frame(vec![]);
+        let clear = harness.position_of("Clear cookies");
+        harness.click(clear.x, clear.y);
+        assert!(harness.log.borrow().cookies_cleared);
+        let keep = harness.position_of("Stay signed in to sites");
+        harness.click(keep.x, keep.y);
+        harness.frame(vec![]);
+        eframe::App::on_exit(&mut harness.app, None);
+        assert_eq!(harness.log.borrow().cookies_kept, [true, false, false]);
     }
 
     #[test]

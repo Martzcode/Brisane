@@ -21,6 +21,7 @@ fn main() {
     run_content_process_if_asked();
     let options = ServoOptions {
         cache: None,
+        cookies: None,
         isolated: std::env::var_os("BRISANE_ISOLATION").is_some(),
     };
     let start = Instant::now();

@@ -136,7 +136,10 @@ fn main() {
     {
         show_busy_page(url);
     }
-    check_abrupt_end();
+    // Ending at the wrong time used to block, but only now and then.
+    for _ in 0..3 {
+        check_abrupt_end();
+    }
 
     let mut engine = ServoEngine::with_options(&ServoOptions {
         isolated: true,

@@ -44,8 +44,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let options = Options::parse(std::env::args().skip(1))
         .map_err(|error| format!("{error}\nusage: brisane [--private] [--single-process] [URL]"))?;
     let cache = brisane::storage::cache_dir().filter(|_| !options.private);
+    let data = brisane::storage::data_dir().filter(|_| !options.private);
     let mut engine = ServoEngine::with_options(&ServoOptions {
         cache,
+        cookies: data,
         isolated: !options.single_process,
     })?;
     let store = SettingsStore {
