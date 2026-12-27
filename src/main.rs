@@ -1,6 +1,7 @@
+use brisane::address;
 use brisane::engine::{ServoEngine, ServoOptions, WebEngine};
 use brisane::launch::Options;
-use brisane::ui::{BrowserUi, EguiUi, normalize_address};
+use brisane::ui::{BrowserUi, EguiUi};
 
 fn main() {
     brisane::engine::run_content_process_if_asked();
@@ -19,7 +20,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         isolated: !options.single_process,
     })?;
     if let Some(url) = &options.url {
-        engine.load_url(&normalize_address(url))?;
+        engine.load_url(&address::resolve(url))?;
     }
     let ui = EguiUi {
         private: options.private,

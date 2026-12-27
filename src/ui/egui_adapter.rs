@@ -13,9 +13,9 @@ use super::egui_dialog::DialogBox;
 use super::egui_input::{InputTranslator, to_cursor_icon};
 use super::egui_select::{SelectOutcome, SelectPopup};
 use super::egui_tabs::{self, TabAction};
-use super::{BrowserUi, UiError, normalize_address};
+use super::{BrowserUi, UiError};
 use crate::engine::{ContextAction, EngineRequest, Security, TabId, WebEngine};
-use crate::{downloads, launch, storage};
+use crate::{address, downloads, launch, storage};
 
 /// The engine asks for a repaint when it needs one. This is only a safety net.
 const IDLE_INTERVAL: Duration = Duration::from_millis(250);
@@ -141,20 +141,26 @@ impl BrowserApp {
 
             let response = ui.add_sized(
                 [ui.available_width(), 24.0],
-                egui::TextEdit::singleline(&mut self.address).hint_text("Enter an address"),
+                egui::TextEdit::singleline(&mut self.address)
+                    .hint_text("Search or enter an address"),
             );
             if std::mem::take(&mut self.focus_address) {
                 response.request_focus();
             }
             self.select_address_on_focus(ui, &response);
-            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                let url = normalize_address(&self.address);
+            let is_validated =
+                response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if is_validated && !self.address.trim().is_empty() {
+                let url = address::resolve(&self.address);
                 self.error = self.engine.load_url(&url).err().map(|e| e.to_string());
+                // Let the user correct a mistake instead of typing everything again.
                 self.focus_page = self.error.is_none();
-            } else if !response.has_focus()
-                && let Some(url) = state.url
-            {
-                self.address = displayed_address(url);
+                self.focus_address = self.error.is_some();
+            } else if !response.has_focus() {
+                self.error = None;
+                if let Some(url) = state.url {
+                    self.address = displayed_address(url);
+                }
             }
         });
         if let Some(error) = &self.error {
@@ -664,6 +670,7 @@ mod tests {
             log.active = 0;
         }
         fn load_url(&mut self, url: &str) -> Result<(), EngineError> {
+            crate::engine::validate_url(url)?;
             self.0.borrow_mut().loaded.push(url.to_owned());
             Ok(())
         }
@@ -1245,6 +1252,44 @@ mod tests {
         let button = harness.position_of("Reload");
         harness.click(button.x, button.y);
         assert_eq!(harness.log.borrow().navigation, ["reload"]);
+    }
+
+    #[test]
+    fn text_that_is_not_an_address_is_searched_for() {
+        let mut harness = Harness::new();
+        harness.click(700.0, TOOLBAR);
+        harness.press(egui::Key::Enter);
+        assert!(harness.log.borrow().loaded.is_empty());
+
+        harness.click(700.0, TOOLBAR);
+        harness.frame(vec![egui::Event::Text("two words".to_owned())]);
+        harness.press(egui::Key::Enter);
+        let search = "https://duckduckgo.com/?q=two+words";
+        assert_eq!(harness.log.borrow().loaded, [search]);
+    }
+
+    #[test]
+    fn an_invalid_address_can_be_corrected() {
+        let mut harness = Harness::new();
+        harness.click(700.0, TOOLBAR);
+        harness.frame(vec![egui::Event::Text("htp://example.com".to_owned())]);
+        harness.press(egui::Key::Enter);
+        harness.frame(vec![]);
+        assert!(harness.text().contains("not allowed"));
+        assert_eq!(harness.app.address, "htp://example.com");
+
+        // The bar still has the focus: no need to click again.
+        harness.frame(vec![egui::Event::Text("example.com".to_owned())]);
+        harness.press(egui::Key::Enter);
+        assert_eq!(harness.log.borrow().loaded, ["https://example.com"]);
+        assert!(!harness.text().contains("not allowed"));
+
+        // The message goes away with the text it was about.
+        harness.click(700.0, TOOLBAR);
+        harness.frame(vec![egui::Event::Text("htp://".to_owned())]);
+        harness.press(egui::Key::Enter);
+        harness.click(700.0, 500.0);
+        assert!(!harness.text().contains("not allowed"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Brisane: a lightweight and secure web browser.
 
+pub mod address;
 pub mod downloads;
 pub mod engine;
 pub mod launch;
