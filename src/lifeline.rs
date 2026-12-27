@@ -43,8 +43,18 @@ pub fn follow() {
             drop(file);
             let _ = fs::remove_file(&path);
         }
-        process::exit(0);
+        exit_now();
     });
+}
+
+/// `process::exit` first cleans up what the script engine may still be using in another thread,
+/// which can block forever.
+fn exit_now() -> ! {
+    unsafe extern "C" {
+        fn _exit(code: i32) -> !;
+    }
+    // SAFETY: always available, and nothing runs in this process afterwards.
+    unsafe { _exit(0) }
 }
 
 /// Windows keeps a process that crashed for many seconds, to write its memory in a report. The tab
