@@ -357,6 +357,8 @@ impl BrowserApp {
             self.engine.resize(size.0, size.1);
         }
 
+        // Visible while there is no page to draw: the window itself is black.
+        ui.painter().rect_filled(rect, 0.0, ui.visuals().panel_fill);
         self.engine.set_scale_factor(scale);
         self.forward_input(ui, rect, scale);
 
@@ -419,7 +421,7 @@ impl BrowserApp {
             ui.vertical_centered(|ui| {
                 ui.heading("This page crashed");
                 ui.add_space(8.0);
-                ui.label("Your other tabs are not affected.");
+                ui.label("Tabs showing other sites are not affected.");
                 ui.add_space(16.0);
                 if ui.button("Reload").clicked() {
                     self.engine.reload();

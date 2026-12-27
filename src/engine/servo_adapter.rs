@@ -30,7 +30,7 @@ use super::{
     PageState, Point, Security, SelectItem, SelectMenu, SelectOption, Tab, TabId, Waker, WebEngine,
     validate_url,
 };
-use crate::{downloads, search};
+use crate::{downloads, lifeline, search};
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
 /// Files are stored uncompressed: a single site can take tens of megabytes.
@@ -112,8 +112,8 @@ struct Health {
 }
 
 /// How often to check that the processes of the pages are alive.
-const CRASH_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-const CRASH_ANSWER_DELAY: Duration = Duration::from_secs(4);
+const CRASH_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+const CRASH_ANSWER_DELAY: Duration = Duration::from_secs(2);
 /// A page that is just being created fails too, but not for long.
 const CRASH_FAILURES: u32 = 2;
 /// How long the menu waits for the selected text, in case the page is busy.
@@ -444,13 +444,17 @@ fn check_health(tab: &ServoTab) {
 }
 
 /// Servo runs this same program again for each isolated site, with these arguments. Has to be
-/// called first thing: does not return in such a process.
+/// called first thing, before starting any thread: does not return in such a process.
 pub fn run_content_process_if_asked() {
     let mut arguments = std::env::args().skip(1);
     if arguments.next().as_deref() == Some("--content-process") {
+        lifeline::follow();
         let token = arguments.next().unwrap_or_default();
         servo::run_content_process(token);
         std::process::exit(0);
+    }
+    if let Err(error) = lifeline::hold() {
+        eprintln!("brisane: pages may keep running after the program ends: {error}");
     }
 }
 

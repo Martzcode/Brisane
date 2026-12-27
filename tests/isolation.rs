@@ -3,6 +3,8 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,12 +18,16 @@ const COUNTER: &str = "<!DOCTYPE html><title>0</title><script>
     setInterval(() => document.title = Number(document.title) + 1, 50);
 </script>";
 const TITLE: &str = "Too deep";
+const BUSY_ARGUMENT: &str = "--busy";
+const BUSY_TITLE: &str = "Busy";
+const BUSY_PAGE: &str =
+    "<!DOCTYPE html><title>Busy</title><script>setTimeout(() => { for (;;); }, 200)</script>";
 
 /// Overflows the stack of its process.
 fn crashing_page() -> String {
     format!(
         "<!DOCTYPE html><title>{TITLE}</title>{}",
-        "<div>".repeat(50_000)
+        "<div>".repeat(20_000)
     )
 }
 
@@ -40,6 +46,8 @@ fn serve(host: &str) -> String {
                 }
                 let page = if request[..read].starts_with(b"GET /crash ") {
                     crashing_page()
+                } else if request[..read].starts_with(b"GET /busy ") {
+                    BUSY_PAGE.to_owned()
                 } else {
                     COUNTER.to_owned()
                 };
@@ -71,8 +79,64 @@ fn count(state: &PageState) -> u32 {
     title.parse().unwrap_or_default()
 }
 
+/// Runs this program again on a page that never stops working, and ends it abruptly. The process of
+/// the page must not outlive it.
+fn check_abrupt_end() {
+    let site = serve("127.0.0.1");
+    let program = std::env::current_exe().expect("program");
+    let mut child = Command::new(program)
+        .args([BUSY_ARGUMENT, &format!("{site}busy")])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let mut ready = [0; 5];
+    let mut output = child.stdout.take().expect("output");
+    output
+        .read_exact(&mut ready)
+        .expect("the page should start");
+
+    // Let the page enter its endless loop.
+    thread::sleep(Duration::from_secs(1));
+    child.kill().expect("kill");
+    child.wait().expect("wait");
+
+    // Every process of the program holds the other end of this pipe until it ends.
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = output.read_to_end(&mut Vec::new());
+        let _ = sender.send(());
+    });
+    receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("a page outlived the program");
+}
+
+/// What the program run by `check_abrupt_end` does.
+fn show_busy_page(url: &str) -> ! {
+    let mut engine = ServoEngine::with_options(&ServoOptions {
+        isolated: true,
+        ..ServoOptions::default()
+    })
+    .expect("engine should start");
+    engine.load_url(url).expect("load_url");
+    wait(&mut engine, "busy page", |state| {
+        state.title.as_deref() == Some(BUSY_TITLE)
+    });
+    println!("ready");
+    loop {
+        engine.poll_until(Instant::now() + Duration::from_millis(16));
+    }
+}
+
 fn main() {
     run_content_process_if_asked();
+    let arguments: Vec<String> = std::env::args().collect();
+    if let [_, argument, url] = &arguments[..]
+        && argument == BUSY_ARGUMENT
+    {
+        show_busy_page(url);
+    }
+    check_abrupt_end();
 
     let mut engine = ServoEngine::with_options(&ServoOptions {
         isolated: true,
