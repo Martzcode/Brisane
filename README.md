@@ -25,6 +25,7 @@ Powered by the [Servo](https://servo.org/) engine and [egui](https://github.com/
 
 ## Features
 
+- One process for each site: a page that crashes does not take the others down
 - Clear warnings for unencrypted pages and invalid certificates
 - Tabs, with the usual shortcuts and protection against unwanted popups
 - Page rendering with Servo, a modern engine written in Rust
@@ -59,7 +60,7 @@ brisane [--private] [URL]
 
 ## Roadmap
 
-- [ ] Process isolation and sandboxing of web content
+- [ ] Sandboxing of web content
 - [ ] Search from the address bar
 
 Ideas and bug reports are welcome in the [issues](https://github.com/Martzcode/Brisane/issues).
