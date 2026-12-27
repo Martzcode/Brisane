@@ -2,23 +2,23 @@
 
 use std::net::IpAddr;
 
-use crate::search;
+use crate::search::SearchEngine;
 
 /// Turns the text into the URL of a site, or of a web search if it does not look like an address.
 ///
 /// The result is not trusted: the engine still validates it before loading.
-pub fn resolve(input: &str) -> String {
+pub fn resolve(input: &str, engine: SearchEngine) -> String {
     let input = input.trim();
     // Same shortcut as other browsers, to search for something that looks like an address.
     if let Some(text) = input.strip_prefix('?') {
-        return search::search_url(text).into();
+        return engine.url(text).into();
     }
     if input.contains("://") {
         return input.to_owned();
     }
     match site_scheme(input) {
         Some(scheme) => format!("{scheme}://{input}"),
-        None => search::search_url(input).into(),
+        None => engine.url(input).into(),
     }
 }
 
@@ -82,6 +82,10 @@ mod tests {
     use super::*;
     use crate::engine::validate_url;
 
+    fn open(input: &str) -> String {
+        resolve(input, SearchEngine::DuckDuckGo)
+    }
+
     #[test]
     fn addresses_are_opened() {
         for (input, expected) in [
@@ -106,7 +110,7 @@ mod tests {
             ("127.0.0.1:8000", "http://127.0.0.1:8000"),
             ("[::1]:8000", "http://[::1]:8000"),
         ] {
-            assert_eq!(resolve(input), expected, "{input}");
+            assert_eq!(open(input), expected, "{input}");
         }
     }
 
@@ -129,14 +133,14 @@ mod tests {
             "what?",
             "and/or",
         ] {
-            let url = resolve(input);
+            let url = open(input);
             assert!(
                 url.starts_with("https://duckduckgo.com/?q="),
                 "{input}: {url}"
             );
         }
         assert_eq!(
-            resolve("?example.com"),
+            open("?example.com"),
             "https://duckduckgo.com/?q=example.com"
         );
     }
@@ -149,7 +153,7 @@ mod tests {
             "file:///etc/passwd",
             "about:config",
         ] {
-            let url = resolve(input);
+            let url = open(input);
             let is_search = url.starts_with("https://duckduckgo.com/?q=");
             assert!(is_search || validate_url(&url).is_err(), "{input}: {url}");
         }

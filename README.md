@@ -30,7 +30,7 @@ Powered by the [Servo](https://servo.org/) engine and [egui](https://github.com/
 - Tabs, with the usual shortcuts and protection against unwanted popups
 - Page rendering with Servo, a modern engine written in Rust
 - Mouse, wheel and keyboard input, including international keyboard layouts
-- Address bar that also searches the web, back, forward and reload
+- Address bar that also searches the web, with the search engine of your choice, back, forward and reload
 - Text fields, drop-down lists and native cursors
 - Full context menu: save pages, links and images, take screenshots, view the source, search the web for the selected text
 - Private windows, which keep nothing on disk

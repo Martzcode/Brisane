@@ -4,6 +4,7 @@
 use brisane::address;
 use brisane::engine::{ServoEngine, ServoOptions, WebEngine};
 use brisane::launch::Options;
+use brisane::settings::SettingsStore;
 use brisane::ui::{BrowserUi, EguiUi};
 
 fn main() {
@@ -47,12 +48,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         cache,
         isolated: !options.single_process,
     })?;
+    let store = SettingsStore {
+        directory: brisane::storage::config_dir(),
+    };
+    let settings = store.load();
     if let Some(url) = &options.url {
-        engine.load_url(&address::resolve(url))?;
+        engine.load_url(&address::resolve(url, settings.search_engine))?;
     }
     let ui = EguiUi {
         private: options.private,
         single_process: options.single_process,
+        settings: store,
     };
     Box::new(ui).run(Box::new(engine))?;
     Ok(())

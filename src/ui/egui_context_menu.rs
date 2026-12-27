@@ -5,6 +5,7 @@ use std::rc::Rc;
 use eframe::egui;
 
 use crate::engine::{ContextAction, ContextMenu, ContextMenuItem};
+use crate::search::SearchEngine;
 
 const WIDTH: f32 = 300.0;
 const MAX_SEARCH_LENGTH: usize = 24;
@@ -22,14 +23,16 @@ pub(super) struct MenuPopup {
     /// Item reached with the arrow keys, counting from the first group.
     highlighted: Option<usize>,
     rect: egui::Rect,
+    engine: SearchEngine,
 }
 
 impl MenuPopup {
-    pub fn new(menu: Rc<ContextMenu>) -> Self {
+    pub fn new(menu: Rc<ContextMenu>, engine: SearchEngine) -> Self {
         Self {
             menu,
             highlighted: None,
             rect: egui::Rect::NOTHING,
+            engine,
         }
     }
 
@@ -135,7 +138,7 @@ impl MenuPopup {
                 let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
                 let short: String = words.chars().take(MAX_SEARCH_LENGTH).collect();
                 let more = if short.len() < words.len() { "..." } else { "" };
-                return format!("Search the web for \"{short}{more}\"");
+                return format!("Search {} for \"{short}{more}\"", self.engine.name());
             }
         };
         label.to_owned()

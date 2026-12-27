@@ -76,6 +76,8 @@ pub enum EngineRequest {
         content: Vec<u8>,
     },
     CopyImage(Frame),
+    /// Open a tab with the results of a search.
+    Search(String),
     /// Tell the user that something they asked for failed.
     Report(String),
 }

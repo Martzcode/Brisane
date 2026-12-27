@@ -9,6 +9,7 @@ mod egui_context_menu;
 mod egui_dialog;
 mod egui_input;
 mod egui_select;
+mod egui_settings;
 mod egui_tabs;
 
 pub use egui_adapter::EguiUi;
