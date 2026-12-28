@@ -44,7 +44,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS is disabled for now, as in the release workflow: GitHub often has no runner
+        # available. Enable both together: add `macos-latest` here and uncomment the step below.
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -58,9 +60,9 @@ jobs:
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
         run: bash .github/scripts/install-linux-deps.sh
-      - name: Install build tools (macOS)
-        if: runner.os == 'macOS'
-        run: brew install cmake pkg-config
+      # - name: Install build tools (macOS)
+      #   if: runner.os == 'macOS'
+      #   run: brew install cmake pkg-config
       - name: Test
         if: runner.os != 'Windows'
         run: cargo test --locked

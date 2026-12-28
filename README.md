@@ -104,7 +104,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Every pull request is checked on Linux, Windows and macOS. The project conventions are described in [agent.md](agent.md) (in French).
+Every pull request is checked on Linux and Windows. The project conventions are described in [agent.md](agent.md) (in French).
 
 ## License
 
