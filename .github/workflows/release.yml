@@ -205,7 +205,7 @@ jobs:
   #         if-no-files-found: error
 
   release:
-    # Add `macos` here when the job above is enabled again.
+    # Add `macos` here when the job above is enabled again, and enable it in ci.yml too.
     needs: [version, linux, windows]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
