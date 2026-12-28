@@ -32,7 +32,7 @@ use windows::{
     Win32::{
         Foundation::{
             CloseHandle, CompareObjectHandles, DuplicateHandle, GetLastError,
-            DUPLICATE_CLOSE_SOURCE, DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS,
+            DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS,
             ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NOT_FOUND,
             ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
         },
@@ -51,8 +51,7 @@ use windows::{
                 PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
             },
             Threading::{
-                CreateEventA, GetCurrentProcess, OpenProcess, ResetEvent, INFINITE,
-                PROCESS_DUP_HANDLE,
+                CreateEventA, GetCurrentProcess, ResetEvent, INFINITE,
             },
             IO::{
                 CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetOverlappedResultEx,
@@ -133,7 +132,7 @@ pub fn channel() -> Result<(OsIpcSender, OsIpcReceiver), WinError> {
     let pipe_id = make_pipe_id();
     let pipe_name = make_private_pipe_name(&pipe_id);
 
-    let receiver = OsIpcReceiver::new_named(&pipe_name, false)?;
+    let receiver = OsIpcReceiver::new_named(&pipe_name)?;
     let sender = OsIpcSender::connect_named(&pipe_name)?;
 
     Ok((sender, receiver))
@@ -141,7 +140,7 @@ pub fn channel() -> Result<(OsIpcSender, OsIpcReceiver), WinError> {
 
 /// Unify the creation of sender and receiver duplex pipes to allow for either to be spawned first.
 /// Requires the use of a duplex and therefore lets both sides read and write.
-unsafe fn create_duplex(pipe_name: &CString, for_peer: bool) -> Result<HANDLE, WinError> {
+unsafe fn create_duplex(pipe_name: &CString) -> Result<HANDLE, WinError> {
     CreateFileA(
         PCSTR::from_raw(pipe_name.as_ptr() as *const u8),
         FILE_GENERIC_WRITE.0 | FILE_GENERIC_READ.0,
@@ -152,7 +151,7 @@ unsafe fn create_duplex(pipe_name: &CString, for_peer: bool) -> Result<HANDLE, W
         None,
     )
     .or_else(|_| {
-        let create = |attributes| CreateNamedPipeA(
+        CreateNamedPipeA(
             PCSTR::from_raw(pipe_name.as_ptr() as *const u8),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
@@ -162,13 +161,8 @@ unsafe fn create_duplex(pipe_name: &CString, for_peer: bool) -> Result<HANDLE, W
             0,
             PIPE_BUFFER_SIZE as u32,
             0, // default timeout for WaitNamedPipe (0 == 50ms as default)
-            attributes,
-        );
-        if for_peer {
-            sandbox::with_peer_access(create)
-        } else {
-            create(None)
-        }
+            None,
+        )
     })
 }
 
@@ -240,16 +234,12 @@ impl<'data> Message<'data> {
 /// If we have any channel handles or shmem segments, then we'll send an
 /// OutOfBandMessage after the data message.
 ///
-/// This includes the receiver's process ID, which the receiver checks to
-/// make sure that the message was originally sent to it, and was not sitting
-/// in another channel's buffer when that channel got transferred to another
-/// process.  On Windows, we duplicate handles on the sender side to a specific
-/// receiver.  If the wrong receiver gets it, those handles are not valid.
-/// These handles are recovered by the `recover_handles` method.
+/// The handles in it are still the ones of the sender: `recover_handles` makes them belong to the
+/// receiver. See the `sandbox` module.
 #[derive(Debug)]
 struct OutOfBandMessage {
-    /// Sandboxed process the handles are in, if there is no ticket.
-    target_process_id: u32,
+    /// Key of the sandboxed process the handles are in, if there is no ticket.
+    owner: u128,
     ticket: u128,
     channel_handles: Vec<isize>,
     shmem_handles: Vec<(isize, u64)>, // handle and size
@@ -259,7 +249,7 @@ struct OutOfBandMessage {
 impl OutOfBandMessage {
     fn new() -> OutOfBandMessage {
         OutOfBandMessage {
-            target_process_id: 0,
+            owner: 0,
             ticket: 0,
             channel_handles: vec![],
             shmem_handles: vec![],
@@ -287,13 +277,14 @@ impl OutOfBandMessage {
     }
 
     /// Leaves the handles where the receiver can get them.
-    fn offer_handles(&mut self) {
+    fn offer_handles(&mut self) -> Result<(), WinError> {
         if *sandbox::IS_SANDBOXED {
-            self.target_process_id = *CURRENT_PROCESS_ID;
+            self.owner = sandbox::own_key()?;
         } else {
             let handles = self.handles_mut().map(|handle| mem::take(handle)).collect();
             self.ticket = sandbox::deposit(handles);
         }
+        Ok(())
     }
 
     /// Makes the handles belong to the current process.
@@ -302,7 +293,7 @@ impl OutOfBandMessage {
             sandbox::redeem(self.ticket, self.handle_count())?
         } else {
             let handles: Vec<isize> = self.handles_mut().map(|handle| *handle).collect();
-            sandbox::fetch(self.target_process_id, &handles)?
+            sandbox::fetch(self.owner, &handles)?
         };
         for (slot, handle) in self.handles_mut().zip(handles) {
             *slot = handle;
@@ -317,7 +308,7 @@ impl serde_core::Serialize for OutOfBandMessage {
         S: serde_core::Serializer,
     {
         (
-            self.target_process_id,
+            self.owner,
             self.ticket,
             &self.channel_handles,
             &self.shmem_handles,
@@ -332,10 +323,10 @@ impl<'de> serde_core::Deserialize<'de> for OutOfBandMessage {
     where
         D: serde_core::Deserializer<'de>,
     {
-        let (target_process_id, ticket, channel_handles, shmem_handles, big_data_receiver_handle) =
+        let (owner, ticket, channel_handles, shmem_handles, big_data_receiver_handle) =
             serde_core::Deserialize::deserialize(deserializer)?;
         Ok(OutOfBandMessage {
-            target_process_id,
+            owner,
             ticket,
             channel_handles,
             shmem_handles,
@@ -1135,10 +1126,10 @@ impl OsIpcReceiver {
         }
     }
 
-    fn new_named(pipe_name: &CString, for_peer: bool) -> Result<OsIpcReceiver, WinError> {
+    fn new_named(pipe_name: &CString) -> Result<OsIpcReceiver, WinError> {
         unsafe {
             // create the pipe server
-            let handle = create_duplex(pipe_name, for_peer)?;
+            let handle = create_duplex(pipe_name)?;
 
             Ok(OsIpcReceiver {
                 reader: RefCell::new(MessageReader::new(WinHandle::new(handle))),
@@ -1286,6 +1277,10 @@ impl Clone for OsIpcSender {
 
 impl OsIpcSender {
     pub fn connect(name: String) -> Result<OsIpcSender, WinError> {
+        if *sandbox::IS_SANDBOXED {
+            return sandbox::inherited_connection(&name)
+                .map(|handle| OsIpcSender::from_handle(WinHandle::new(handle)));
+        }
         let pipe_name = make_pipe_name(&Uuid::parse_str(&name).unwrap());
         OsIpcSender::connect_named(&pipe_name)
     }
@@ -1301,7 +1296,7 @@ impl OsIpcSender {
     /// Connect to a pipe server.
     fn connect_named(pipe_name: &CString) -> Result<OsIpcSender, WinError> {
         unsafe {
-            let handle = create_duplex(pipe_name, false)?;
+            let handle = create_duplex(pipe_name)?;
 
             win32_trace!("[c {:?}] connect_to_server success", handle);
 
@@ -1318,8 +1313,8 @@ impl OsIpcSender {
 
     fn needs_fragmentation(data_len: usize, oob: &OutOfBandMessage) -> bool {
         let oob_size = if oob.needs_to_be_sent() {
-            // The ticket is only known once every handle is.
-            postcard::experimental::serialized_size(oob).unwrap() + 32
+            // The ticket or the key is only added once every handle is known.
+            postcard::experimental::serialized_size(oob).unwrap() + 40
         } else {
             0
         };
@@ -1411,7 +1406,7 @@ impl OsIpcSender {
         // If we need to send OOB data, serialize it
         let mut oob_data: Vec<u8> = vec![];
         if oob.needs_to_be_sent() {
-            oob.offer_handles();
+            oob.offer_handles()?;
             oob_data = postcard::to_allocvec(&oob).unwrap();
         }
 
@@ -2016,7 +2011,7 @@ impl OsIpcOneShotServer {
         let pipe_id = make_pipe_id();
         let pipe_name = make_pipe_name(&pipe_id);
         sandbox::prepare();
-        let receiver = OsIpcReceiver::new_named(&pipe_name, true)?;
+        let receiver = OsIpcReceiver::new_named(&pipe_name)?;
         Ok((OsIpcOneShotServer { receiver }, pipe_id.to_string()))
     }
 

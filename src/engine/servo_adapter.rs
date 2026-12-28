@@ -492,7 +492,10 @@ pub fn run_content_process_if_asked() {
             }
         }
         Some(sandbox::ARGUMENT) => {
-            servo::run_content_process(arguments.next().unwrap_or_default());
+            let connection = arguments.next().unwrap_or_default();
+            if connection != sandbox::CHECK {
+                servo::run_content_process(connection);
+            }
             std::process::exit(0);
         }
         _ => {}
@@ -1138,6 +1141,11 @@ impl ServoEngine {
     }
 
     pub fn with_options(options: &ServoOptions) -> Result<Self, EngineError> {
+        if options.isolated {
+            sandbox::check().map_err(|error| {
+                EngineError::Backend(format!("pages cannot run in their sandbox: {error}"))
+            })?;
+        }
         let cache = options.cache.as_deref().and_then(|directory| {
             HttpCacheFiles::open(directory).unwrap_or_else(|error| {
                 eprintln!("brisane: cannot use the disk cache: {error}");

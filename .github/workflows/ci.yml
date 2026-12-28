@@ -74,3 +74,6 @@ jobs:
           cargo test --locked --no-run
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --lib --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:BRISANE_TEST_WITHOUT_ENGINE = '1'
+          cargo test --locked --test sandbox

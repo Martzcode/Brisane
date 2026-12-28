@@ -23,6 +23,8 @@ mod windows {
 
     const REPORT: &str = "BRISANE_TEST_REPORT";
     const TARGET: &str = "BRISANE_TEST_TARGET";
+    /// Set where Servo cannot start: only the check done before it is run in the sandbox.
+    const WITHOUT_ENGINE: &str = "BRISANE_TEST_WITHOUT_ENGINE";
     const PAGE: &str = "<!DOCTYPE html><title>loading</title><script>
         fetch('/data').then(r => r.text()).then(text => document.title = 'got ' + text);
     </script>";
@@ -99,14 +101,20 @@ mod windows {
         let errors = String::from_utf8_lossy(&output.stderr);
         let written = fs::remove_file(file.with_extension("new")).is_ok();
         fs::remove_file(&file).expect("clean up");
-        assert!(output.status.success(), "{text}\n{errors}");
+        let without_engine = env::var_os(WITHOUT_ENGINE).is_some();
+        assert!(
+            without_engine || output.status.success(),
+            "{text}\n{errors}"
+        );
         assert!(!written);
 
         let probes: Vec<&str> = text.lines().filter(|l| l.starts_with("probe ")).collect();
-        // The blank page of the start has its own process, then the site has another one.
-        assert_eq!(probes.len(), 2 * 12, "{text}");
+        // The check, then the blank page of the start, then the site, which has another process.
+        let runs = probes.len() / 12;
+        assert!(runs == 3 || without_engine && runs > 0, "{text}\n{errors}");
+        assert_eq!(probes.len(), runs * 12, "{text}\n{errors}");
         let allowed: Vec<&&str> = probes.iter().filter(|l| l.ends_with("allowed")).collect();
-        assert_eq!(allowed, [&"probe font: allowed"; 2], "{text}");
+        assert_eq!(allowed, vec![&"probe font: allowed"; runs], "{text}");
         println!("sandbox: ok");
     }
 
@@ -119,11 +127,15 @@ mod windows {
         );
         // SAFETY: no other thread is running yet.
         unsafe { env::set_var(TARGET, target) };
-        let mut engine = ServoEngine::with_options(&ServoOptions {
+        let options = ServoOptions {
             isolated: true,
             ..ServoOptions::default()
-        })
-        .expect("engine should start");
+        };
+        if env::var_os(WITHOUT_ENGINE).is_some() {
+            let _ = ServoEngine::with_options(&options);
+            return;
+        }
+        let mut engine = ServoEngine::with_options(&options).expect("engine should start");
         let url = env::var(REPORT).expect("address");
         engine.load_url(&url).expect("load_url");
         let start = Instant::now();
