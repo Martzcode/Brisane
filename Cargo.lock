@@ -8983,8 +8983,6 @@ dependencies = [
 [[package]]
 name = "webrender"
 version = "0.70.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b90e7e9f5be8b8e81a292dc5617bcb06661f5b110891499ff793ca55e364e0ca"
 dependencies = [
  "allocator-api2",
  "bincode",

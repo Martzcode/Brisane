@@ -71,3 +71,5 @@ assets = [
 ipc-channel = { path = "vendor/ipc-channel" }
 # Hands downloaded files over to Brisane: see vendor/servo-net/README.md.
 servo-net = { path = "vendor/servo-net" }
+# Avoids a crash of some graphics drivers: see vendor/webrender/README.md.
+webrender = { path = "vendor/webrender" }
