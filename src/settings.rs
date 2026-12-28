@@ -12,6 +12,7 @@ const THEME: &str = "theme";
 const ZOOM: &str = "zoom";
 const DOWNLOADS: &str = "downloads";
 const KEEP_COOKIES: &str = "keep_cookies";
+const KEEP_HISTORY: &str = "keep_history";
 
 /// Zoom levels to choose from, in percent.
 pub const ZOOM_LEVELS: [u16; 14] = [
@@ -63,6 +64,8 @@ pub struct Settings {
     pub downloads: String,
     /// Stay signed in to sites after closing Brisane.
     pub keep_cookies: bool,
+    /// Remember the visited pages, to find them again.
+    pub keep_history: bool,
 }
 
 impl Default for Settings {
@@ -74,6 +77,7 @@ impl Default for Settings {
             zoom: NORMAL_ZOOM,
             downloads: String::new(),
             keep_cookies: true,
+            keep_history: true,
         }
     }
 }
@@ -105,6 +109,7 @@ impl Settings {
                 DOWNLOADS => settings.downloads = value.to_owned(),
                 // If in doubt, keep nothing.
                 KEEP_COOKIES => settings.keep_cookies = value == "yes",
+                KEEP_HISTORY => settings.keep_history = value == "yes",
                 _ => {}
             }
         }
@@ -120,10 +125,15 @@ impl Settings {
             line(THEME, &self.theme.name().to_lowercase()),
             line(ZOOM, &self.zoom.to_string()),
             line(DOWNLOADS, &self.downloads),
-            line(KEEP_COOKIES, if self.keep_cookies { "yes" } else { "no" }),
+            line(KEEP_COOKIES, yes_or_no(self.keep_cookies)),
+            line(KEEP_HISTORY, yes_or_no(self.keep_history)),
         ]
         .concat()
     }
+}
+
+fn yes_or_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
 }
 
 /// Where the settings are kept.
@@ -173,6 +183,7 @@ mod tests {
                 zoom: 125,
                 downloads: "C:\\My files = here".to_owned(),
                 keep_cookies: false,
+                keep_history: false,
             };
             store.save(&settings).expect("save");
             assert_eq!(store.load(), settings);
