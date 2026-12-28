@@ -1,0 +1,8 @@
+[package]
+name = "trial"
+version = "0.0.0"
+edition = "2024"
+[dependencies]
+ipc-channel = { path = "../vendor/ipc-channel" }
+serde = { version = "1", features = ["derive"] }
+[workspace]

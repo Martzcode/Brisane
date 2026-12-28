@@ -4,22 +4,21 @@ on:
     branches: [feature/msix-test]
 permissions:
   contents: read
-  actions: read
 env:
   CARGO_TERM_COLOR: always
 jobs:
   run:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: sandbox
-          run-id: 52295634599
-          github-token: ${{ github.token }}
+      - run: cargo build --release --locked --manifest-path trial/Cargo.toml
       - name: Run it from a package
         shell: powershell
         env:
@@ -27,12 +26,7 @@ jobs:
         run: |
           $publisher = 'CN=Brisane test'
           New-Item -ItemType Directory layout\Assets, C:\trial | Out-Null
-          Copy-Item sandbox.exe layout\brisane.exe
-          # Software OpenGL, for this trial only.
-          gh release download 26.3.3 --repo pal1000/mesa-dist-win -p mesa3d-26.3.3-release-msvc.7z -D mesa
-          if ((Get-FileHash mesa\*.7z).Hash -ne '13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c') { throw 'unexpected file' }
-          7z x (Get-Item mesa\*.7z) -omesa\files -y | Select-Object -Last 3
-          Copy-Item mesa\files\x64\opengl32.dll, mesa\files\x64\libgallium_wgl.dll layout
+          Copy-Item trial\target\release\trial.exe layout\brisane.exe
           Add-Type -AssemblyName System.Drawing
           foreach ($logo in 'StoreLogo', 'Square44x44Logo', 'Square150x150Logo') {
             $image = New-Object System.Drawing.Bitmap 50, 50
@@ -40,6 +34,7 @@ jobs:
           }
           (Get-Content .github\packaging\AppxManifest.xml -Raw) -replace '@IDENTITY_NAME@', 'Brisane.Test' -replace '@PUBLISHER_DISPLAY@', 'Test' -replace '@PUBLISHER@', $publisher -replace '@VERSION@', '1.0.0.0' | Set-Content -Encoding utf8 layout\AppxManifest.xml
           $tools = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe' | Sort-Object FullName | Select-Object -Last 1 | ForEach-Object DirectoryName
+          'Files: ready'
           & "$tools\makeappx.exe" pack /d layout /p test.msix /nv | Select-Object -Last 1
           $certificate = New-SelfSignedCertificate -Type Custom -Subject $publisher -KeyUsage DigitalSignature -FriendlyName test -CertStoreLocation Cert:\CurrentUser\My -TextExtension '2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}'
           Export-Certificate -Cert $certificate -FilePath test.cer | Out-Null
@@ -50,7 +45,7 @@ jobs:
           $package | Format-List PackageFamilyName, InstallLocation, Status
           Set-Content -Encoding ascii C:\trial\run.cmd @"
           set RUST_BACKTRACE=1
-          "$($package.InstallLocation)\brisane.exe" --nocapture > C:\trial\output.txt 2>&1
+          "$($package.InstallLocation)\brisane.exe" > C:\trial\output.txt 2>&1
           echo exit %errorlevel% >> C:\trial\output.txt
           echo done > C:\trial\done.txt
           "@
