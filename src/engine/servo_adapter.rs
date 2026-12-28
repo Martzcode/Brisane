@@ -28,11 +28,12 @@ use super::cookies::{CookieFile, CookieKey, Cookies, SavedCookie};
 use super::http_cache::HttpCacheFiles;
 use super::servo_downloads::{self, Asked, Incoming, PageFile, PageRead, Progress};
 use super::servo_fetch::{self, Fetch, FetchKind, Fetched};
+use super::servo_find::Finder;
 use super::{
     Content, ContextAction, ContextMenu, ContextMenuItem, ContextTarget, Cursor, Dialog,
-    DialogAnswer, DialogKind, EngineError, EngineRequest, FileRequest, Frame, InputEvent, Key,
-    Modifiers, MouseButton, PageState, Point, Security, SelectItem, SelectMenu, SelectOption, Tab,
-    TabId, Waker, WebEngine, validate_url,
+    DialogAnswer, DialogKind, EngineError, EngineRequest, FileRequest, FindResult, FindStep, Frame,
+    InputEvent, Key, Modifiers, MouseButton, PageState, Point, Security, SelectItem, SelectMenu,
+    SelectOption, Tab, TabId, Waker, WebEngine, validate_url,
 };
 use crate::{downloads, lifeline, sandbox, secret};
 
@@ -896,6 +897,7 @@ pub struct ServoEngine {
     incoming: Arc<Incoming>,
     asked_files: Vec<Asked>,
     page_reads: Vec<PageRead>,
+    finder: Option<Finder>,
     frame: Option<Frame>,
     /// Where the left button was last pressed, until that press has been replayed.
     last_press: Option<Point>,
@@ -1517,6 +1519,7 @@ impl ServoEngine {
             incoming,
             asked_files: Vec::new(),
             page_reads: Vec::new(),
+            finder: None,
             frame: None,
             last_press: None,
             left_button_down: false,
@@ -1745,6 +1748,9 @@ impl WebEngine for ServoEngine {
         self.update_tabs();
         self.update_fetches();
         self.update_downloads();
+        if let Some(finder) = &mut self.finder {
+            finder.poll();
+        }
         self.update_menu();
         self.update_dialog();
         self.reopen_select();
@@ -1861,6 +1867,23 @@ impl WebEngine for ServoEngine {
             }
             None => picker.dismiss(),
         }
+    }
+
+    fn find(&mut self, text: &str, step: FindStep) {
+        let webview = self.active().webview.clone();
+        let finder = match self.finder.take() {
+            Some(finder) if finder.webview.id() == webview.id() => finder,
+            _ => Finder::new(webview),
+        };
+        self.finder.insert(finder).find(text, step);
+    }
+
+    fn find_result(&self) -> Option<FindResult> {
+        self.finder.as_ref().and_then(Finder::result)
+    }
+
+    fn stop_finding(&mut self) {
+        self.finder = None;
     }
 
     fn request_frame(&mut self) {

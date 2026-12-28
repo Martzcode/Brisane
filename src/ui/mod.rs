@@ -8,6 +8,7 @@ mod egui_adapter;
 mod egui_context_menu;
 mod egui_dialog;
 mod egui_downloads;
+mod egui_find;
 mod egui_input;
 mod egui_library;
 mod egui_pages;

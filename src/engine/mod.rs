@@ -9,17 +9,20 @@ mod cookies;
 mod cursor;
 mod dialog;
 mod files;
+mod find;
 mod http_cache;
 mod input;
 mod select;
 mod servo_adapter;
 mod servo_downloads;
 mod servo_fetch;
+mod servo_find;
 
 pub use context_menu::{ContextAction, ContextMenu, ContextMenuItem, ContextTarget};
 pub use cursor::Cursor;
 pub use dialog::{Dialog, DialogAnswer, DialogKind};
 pub use files::{Content, FileRequest};
+pub use find::{FindResult, FindStep};
 pub use input::{InputEvent, Key, Modifiers, MouseButton, Point};
 pub use select::{SelectItem, SelectMenu, SelectOption};
 pub use servo_adapter::{ServoEngine, ServoOptions, run_content_process_if_asked};
@@ -202,6 +205,13 @@ pub trait WebEngine {
     /// Gives these files to the page, or none if the user changed their mind. The page can only
     /// read the files it is given.
     fn answer_file_request(&mut self, files: Option<Vec<PathBuf>>);
+    /// Searches the active tab, and shows what is found. The page only sees what gets
+    /// selected.
+    fn find(&mut self, text: &str, step: FindStep);
+    /// Result of the last search, or `None` while it is going on.
+    fn find_result(&self) -> Option<FindResult>;
+    /// Forgets the search. What was found stays selected.
+    fn stop_finding(&mut self);
     /// Asks the engine to render the current page. The result is delivered by a later
     /// [`WebEngine::poll`] and retrieved with [`WebEngine::take_frame`].
     fn request_frame(&mut self);
