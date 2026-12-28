@@ -34,6 +34,10 @@ name = "files"
 harness = false
 
 [[test]]
+name = "find"
+harness = false
+
+[[test]]
 name = "isolation"
 harness = false
 

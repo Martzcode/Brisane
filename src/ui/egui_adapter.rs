@@ -14,6 +14,7 @@ use eframe::egui;
 use super::egui_context_menu::{MenuOutcome, MenuPopup};
 use super::egui_dialog::DialogBox;
 use super::egui_downloads::{self, DownloadAction};
+use super::egui_find::{FindAction, FindBar};
 use super::egui_input::{InputTranslator, to_cursor_icon};
 use super::egui_library::{HistoryState, LibraryAction, LibraryPanel, Section};
 use super::egui_pages::{self, Suggestions};
@@ -24,7 +25,7 @@ use super::file_dialog;
 use super::{BrowserUi, UiError};
 use crate::downloads::Downloads;
 use crate::engine::{
-    ContextAction, EngineRequest, FileRequest, PageState, Security, Tab, TabId, WebEngine,
+    ContextAction, EngineRequest, FileRequest, FindStep, PageState, Security, Tab, TabId, WebEngine,
 };
 use crate::library::Library;
 use crate::search::SearchEngine;
@@ -141,6 +142,10 @@ struct BrowserApp {
     suggestions_rect: egui::Rect,
     /// Default directory of the saved files.
     downloads: Option<PathBuf>,
+    /// Bar to search in the page, with the address of this page.
+    find_bar: Option<(FindBar, Option<String>)>,
+    /// Kept for the next time.
+    last_search: String,
     saving: Downloads,
     /// Where they were listed in the last frame, over the page.
     saving_rect: egui::Rect,
@@ -176,6 +181,8 @@ impl BrowserApp {
             address_rect: egui::Rect::NOTHING,
             suggestions_rect: egui::Rect::NOTHING,
             downloads: storage::downloads_dir(),
+            find_bar: None,
+            last_search: String::new(),
             saving: Downloads::default(),
             saving_rect: egui::Rect::NOTHING,
             show_file: launch::show_file,
@@ -279,6 +286,7 @@ impl BrowserApp {
             let button = ui.add(button).on_hover_text("Settings");
             if button.clicked() {
                 self.settings_open = !self.settings_open;
+                self.close_find_bar();
                 self.library_panel = None;
             }
         });
@@ -336,6 +344,7 @@ impl BrowserApp {
 
     /// Opens the panel, moves it to another section, or closes it if it is already there.
     fn toggle_library(&mut self, section: Section) {
+        self.close_find_bar();
         self.settings_open = false;
         match &mut self.library_panel {
             Some(panel) if panel.section != section => panel.section = section,
@@ -619,6 +628,63 @@ impl BrowserApp {
         }
     }
 
+    fn open_find_bar(&mut self) {
+        self.settings_open = false;
+        self.library_panel = None;
+        let address = self.engine.state().url;
+        let last_search = &self.last_search;
+        let (bar, _) = self
+            .find_bar
+            .get_or_insert_with(|| (FindBar::new(last_search.clone()), address));
+        bar.focus();
+    }
+
+    fn close_find_bar(&mut self) {
+        if let Some((bar, _)) = self.find_bar.take() {
+            self.last_search = bar.text;
+            self.engine.stop_finding();
+        }
+    }
+
+    /// Goes to another match, even when the bar is closed.
+    fn find_again(&mut self, step: FindStep) {
+        if self.find_bar.is_none() {
+            self.open_find_bar();
+        }
+        if let Some((bar, _)) = &self.find_bar
+            && !bar.text.trim().is_empty()
+        {
+            self.engine.find(&bar.text, step);
+        }
+    }
+
+    fn show_find_bar(&mut self, ctx: &egui::Context, page: egui::Rect) {
+        // The results are the ones of a single page. Going to a part of it changes nothing.
+        let without_fragment = |url: &Option<String>| {
+            let url = url.as_deref().unwrap_or_default();
+            url.split('#').next().unwrap_or_default().to_owned()
+        };
+        let address = without_fragment(&self.engine.state().url);
+        let result = self.engine.find_result();
+        let Some((bar, searched)) = &mut self.find_bar else {
+            return;
+        };
+        if without_fragment(searched) != address {
+            return self.close_find_bar();
+        }
+        match bar.show(ctx, page, result) {
+            None => {}
+            Some(FindAction::Close) => {
+                self.close_find_bar();
+                self.focus_page = true;
+            }
+            Some(FindAction::Find(step)) if !bar.text.trim().is_empty() => {
+                self.engine.find(&bar.text, step);
+            }
+            Some(FindAction::Find(_)) => self.engine.stop_finding(),
+        }
+    }
+
     fn show_downloads(&mut self, ctx: &egui::Context, page: egui::Rect) {
         let (rect, action) = egui_downloads::show(ctx, page, &mut self.saving);
         self.saving_rect = rect;
@@ -713,6 +779,19 @@ impl BrowserApp {
         }
         if pressed(Modifiers::COMMAND, Key::D) {
             self.add_favorite(&self.engine.state());
+        }
+        if pressed(Modifiers::COMMAND, Key::F) {
+            self.open_find_bar();
+        }
+        for (modifiers, key, step) in [
+            (shift, Key::G, FindStep::Previous),
+            (Modifiers::COMMAND, Key::G, FindStep::Next),
+            (Modifiers::SHIFT, Key::F3, FindStep::Previous),
+            (Modifiers::NONE, Key::F3, FindStep::Next),
+        ] {
+            if pressed(modifiers, key) {
+                self.find_again(step);
+            }
         }
         for (modifiers, private) in [(shift, true), (Modifiers::COMMAND, false)] {
             if pressed(modifiers, Key::N) {
@@ -883,6 +962,7 @@ impl BrowserApp {
             suggestions.show(ui.ctx(), self.address_rect);
             self.suggestions_rect = suggestions.rect();
         }
+        self.show_find_bar(ui.ctx(), rect);
         self.show_downloads(ui.ctx(), rect);
         self.show_notice(ui.ctx(), rect);
     }
@@ -974,7 +1054,9 @@ impl BrowserApp {
         // The panels have text fields: the page must not take the focus from them.
         let dialog_open = self.dialog.is_some() || panel_open;
         // The page is still there behind these, and must not notice them.
-        let covered = [self.suggestions_rect, self.saving_rect];
+        let find_rect = self.find_bar.as_ref().map(|(bar, _)| bar.rect());
+        let find_rect = find_rect.unwrap_or(egui::Rect::NOTHING);
+        let covered = [self.suggestions_rect, self.saving_rect, find_rect];
         let is_covered = |pos: egui::Pos2| covered.iter().any(|area| area.contains(pos));
         let pressed_on_page = ui.input(|i| {
             i.events.iter().any(|event| {
@@ -998,9 +1080,10 @@ impl BrowserApp {
             );
         });
 
+        // Servo greys out what is selected when the page does not have the focus.
         let window_focused = ui.input(|i| i.focused);
         self.engine
-            .set_focused(response.has_focus() && window_focused);
+            .set_focused((response.has_focus() || self.find_bar.is_some()) && window_focused);
         // The page still gets the release of what was pressed before the list appeared.
         let events = ui.input(|i| {
             let mut events = i.events.clone();
@@ -1107,8 +1190,8 @@ mod tests {
     use super::*;
     use crate::engine::{
         Content, ContextAction, ContextMenu, ContextMenuItem, Cursor, Dialog, DialogAnswer,
-        DialogKind, EngineError, Frame, InputEvent, Key, PageState, SelectItem, SelectMenu,
-        SelectOption, Tab, Waker,
+        DialogKind, EngineError, FindResult, Frame, InputEvent, Key, PageState, SelectItem,
+        SelectMenu, SelectOption, Tab, Waker,
     };
 
     #[derive(Default)]
@@ -1141,6 +1224,7 @@ mod tests {
         dialog: Option<Rc<Dialog>>,
         file_request: Option<Rc<FileRequest>>,
         files: Option<Option<Vec<PathBuf>>>,
+        searches: Vec<(String, FindStep)>,
         answer: Option<(DialogAnswer, bool)>,
         loading: bool,
     }
@@ -1298,6 +1382,18 @@ mod tests {
             let mut log = self.0.borrow_mut();
             log.file_request = None;
             log.files = Some(files);
+        }
+        fn find(&mut self, text: &str, step: FindStep) {
+            self.0.borrow_mut().searches.push((text.to_owned(), step));
+        }
+        fn find_result(&self) -> Option<FindResult> {
+            Some(FindResult {
+                current: 2,
+                total: 7,
+            })
+        }
+        fn stop_finding(&mut self) {
+            self.0.borrow_mut().searches.clear();
         }
         fn request_frame(&mut self) {}
         fn take_frame(&mut self) -> Option<Frame> {
@@ -1891,6 +1987,42 @@ mod tests {
         harness.frame(vec![]);
         assert!(harness.log.borrow().files.is_none());
         assert!(harness.log.borrow().file_request.is_some());
+    }
+
+    #[test]
+    fn the_page_is_searched_from_the_keyboard() {
+        let mut harness = Harness::new();
+        harness.press_with(egui::Key::F, egui::Modifiers::COMMAND);
+        harness.log.borrow_mut().take_pressed_keys();
+        harness.frame(vec![egui::Event::Text("word".to_owned())]);
+        harness.press(egui::Key::Enter);
+        harness.press_with(egui::Key::Enter, egui::Modifiers::SHIFT);
+        harness.press(egui::Key::F3);
+        let searches: Vec<_> = harness.log.borrow().searches.clone();
+        let expected = [
+            FindStep::Stay,
+            FindStep::Next,
+            FindStep::Previous,
+            FindStep::Next,
+        ];
+        assert_eq!(searches, expected.map(|step| ("word".to_owned(), step)));
+        assert!(harness.text().contains("2/7"));
+        assert!(harness.log.borrow_mut().take_pressed_keys().is_empty());
+
+        harness.press(egui::Key::Escape);
+        assert!(harness.app.find_bar.is_none());
+        assert!(harness.log.borrow().searches.is_empty());
+        // Same text the next time, replaced by typing.
+        harness.press_with(egui::Key::F, egui::Modifiers::COMMAND);
+        assert!(harness.text().contains("word"));
+        harness.frame(vec![egui::Event::Text("x".to_owned())]);
+        let last = harness.log.borrow().searches.last().cloned();
+        assert_eq!(last, Some(("x".to_owned(), FindStep::Stay)));
+
+        // Another page.
+        harness.log.borrow_mut().url = Some("https://example.com/".to_owned());
+        harness.frame(vec![]);
+        assert!(harness.app.find_bar.is_none());
     }
 
     #[test]

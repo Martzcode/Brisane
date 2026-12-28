@@ -36,6 +36,7 @@ Powered by the [Servo](https://servo.org/) engine and [egui](https://github.com/
 - Text fields, drop-down lists and native cursors
 - Full context menu: save pages, links and images, take screenshots, view the source, search the web for the selected text
 - Downloads without size limit, which never replace nor open a file, and sending files to sites
+- Search in the page, ignoring case and accents
 - Private windows, which keep nothing on disk
 - Page messages (`alert`, `confirm`, `prompt`) that cannot be mistaken for the browser's own
 - Settings: search engine, start page, light or dark theme, default zoom, downloads folder
