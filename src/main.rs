@@ -4,6 +4,7 @@
 use brisane::address;
 use brisane::engine::{ServoEngine, ServoOptions, WebEngine};
 use brisane::launch::Options;
+use brisane::library::Library;
 use brisane::settings::SettingsStore;
 use brisane::ui::{BrowserUi, EguiUi};
 
@@ -43,6 +44,10 @@ fn show_error(message: &str) {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let options = Options::parse(std::env::args().skip(1))
         .map_err(|error| format!("{error}\nusage: brisane [--private] [--single-process] [URL]"))?;
+    // Adding a favorite is a choice of the user: private windows can do it too.
+    let library = brisane::storage::data_dir()
+        .map(|directory| Library::open(&directory, !options.private))
+        .unwrap_or_default();
     let cache = brisane::storage::cache_dir().filter(|_| !options.private);
     let data = brisane::storage::data_dir().filter(|_| !options.private);
     let mut engine = ServoEngine::with_options(&ServoOptions {
@@ -66,6 +71,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         private: options.private,
         single_process: options.single_process,
         settings: store,
+        library,
     };
     Box::new(ui).run(Box::new(engine))?;
     Ok(())

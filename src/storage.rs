@@ -1,7 +1,8 @@
 //! Where Brisane keeps its files.
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 /// Where files saved by the user go.
 pub fn downloads_dir() -> Option<PathBuf> {
@@ -48,6 +49,16 @@ pub fn cache_dir() -> Option<PathBuf> {
             .or_else(|| Some(variable("HOME")?.join(".cache")))
             .map(|directory| directory.join("brisane"))
     }
+}
+
+/// The cache tells which sites were visited: keep it from the other users of the machine. On
+/// Windows, the profile of the user is already private.
+pub(crate) fn create_private_directory(directory: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(directory)
 }
 
 fn variable(name: &str) -> Option<PathBuf> {

@@ -14,6 +14,7 @@ pub(super) struct PanelOutcome {
     pub open: bool,
     pub clear_cache: bool,
     pub clear_cookies: bool,
+    pub clear_history: bool,
 }
 
 /// Lets the user change `settings`. `downloads` is the directory used when none is chosen.
@@ -25,6 +26,7 @@ pub(super) fn show(
     can_keep_cookies: bool,
 ) -> PanelOutcome {
     let mut clear_cookies = false;
+    let mut clear_history = false;
     let mut clear_cache = false;
     let area = egui::Area::new(egui::Id::unique("settings"))
         .order(egui::Order::Foreground)
@@ -53,7 +55,16 @@ pub(super) fn show(
                                         "Keeps the cookies, encrypted, after closing Brisane.",
                                     );
                             }
-                            ui.horizontal(|ui| {
+                            ui.checkbox(&mut settings.keep_history, "Remember visited pages")
+                                .on_hover_text(
+                                    "Used by the history and the address bar. Never leaves this \
+                                     computer.",
+                                );
+                            ui.horizontal_wrapped(|ui| {
+                                clear_history = ui
+                                    .button("Clear history")
+                                    .on_hover_text("Forgets the visited pages, not the favorites.")
+                                    .clicked();
                                 clear_cookies = ui
                                     .button("Clear cookies")
                                     .on_hover_text("Signs you out of most sites.")
@@ -78,6 +89,7 @@ pub(super) fn show(
         open: !is_left,
         clear_cache,
         clear_cookies,
+        clear_history,
     }
 }
 

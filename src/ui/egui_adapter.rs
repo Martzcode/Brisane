@@ -1,6 +1,7 @@
 //! egui implementation of [`BrowserUi`]. Only this module and its `egui_*` siblings use
 //! egui types.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,11 +12,14 @@ use eframe::egui;
 use super::egui_context_menu::{MenuOutcome, MenuPopup};
 use super::egui_dialog::DialogBox;
 use super::egui_input::{InputTranslator, to_cursor_icon};
+use super::egui_library::{HistoryState, LibraryAction, LibraryPanel, Section};
+use super::egui_pages::{self, Suggestions};
 use super::egui_select::{SelectOutcome, SelectPopup};
 use super::egui_settings;
 use super::egui_tabs::{self, TabAction};
 use super::{BrowserUi, UiError};
-use crate::engine::{ContextAction, EngineRequest, Security, TabId, WebEngine};
+use crate::engine::{ContextAction, EngineRequest, PageState, Security, Tab, TabId, WebEngine};
+use crate::library::Library;
 use crate::search::SearchEngine;
 use crate::settings::{Settings, SettingsStore, Theme, next_zoom};
 use crate::{address, downloads, launch, storage};
@@ -24,7 +28,7 @@ use crate::{address, downloads, launch, storage};
 const IDLE_INTERVAL: Duration = Duration::from_millis(250);
 /// Distance to scroll with a touchpad to change the zoom by one level.
 const ZOOM_SCROLL: f32 = 50.0;
-const COOKIES_INTERVAL: Duration = Duration::from_secs(60);
+const SAVE_INTERVAL: Duration = Duration::from_secs(60);
 const NOTICE_DURATION: Duration = Duration::from_secs(6);
 /// Time given to the engine in each frame while a page loads. Leaves enough of the usual 16 ms to
 /// draw the interface.
@@ -34,7 +38,12 @@ const BACK_ICON: &str = "←";
 const FORWARD_ICON: &str = "→";
 const RELOAD_ICON: &str = "↻";
 const SETTINGS_ICON: &str = "≡";
-const SETTINGS_WIDTH: f32 = 24.0;
+const LIBRARY_ICON: &str = "◷";
+/// Room for the buttons on the right of the address bar.
+const BUTTON_WIDTH: f32 = 24.0;
+const MAX_SUGGESTIONS: usize = 6;
+/// Some pages never stop loading.
+const VISIT_DELAY: Duration = Duration::from_secs(5);
 
 /// The emoji fonts of egui are left out to keep the binary small, and among the remaining ones
 /// only the monospace font has arrows.
@@ -50,6 +59,7 @@ pub struct EguiUi {
     /// Passed on to the windows opened from this one.
     pub single_process: bool,
     pub settings: SettingsStore,
+    pub library: Library,
 }
 
 impl BrowserUi for EguiUi {
@@ -70,11 +80,20 @@ impl BrowserUi for EguiUi {
                 app.single_process = self.single_process;
                 app.settings = self.settings.load();
                 app.store = self.settings;
+                app.library = self.library;
                 Ok(Box::new(app))
             }),
         )
         .map_err(|e| UiError(e.to_string()))
     }
+}
+
+/// Page of a tab, to tell when it goes to another one.
+struct SeenPage {
+    url: String,
+    title: String,
+    since: Instant,
+    is_visited: bool,
 }
 
 struct BrowserApp {
@@ -103,8 +122,16 @@ struct BrowserApp {
     dark: Option<bool>,
     /// Distance scrolled with a touchpad since the last change of zoom.
     zoom_scroll: f32,
-    cookies_saved: Instant,
+    saved: Instant,
     cookies_failed: bool,
+    history_failed: bool,
+    library: Library,
+    library_panel: Option<LibraryPanel>,
+    seen: HashMap<TabId, SeenPage>,
+    suggestions: Option<Suggestions>,
+    address_rect: egui::Rect,
+    /// Where the suggestions were drawn in the last frame, over the page.
+    suggestions_rect: egui::Rect,
     downloads: Option<PathBuf>,
     open_window: fn(&launch::Options) -> io::Result<()>,
     /// Message about something that was just done, and when it appeared.
@@ -124,8 +151,15 @@ impl BrowserApp {
             applied: None,
             dark: None,
             zoom_scroll: 0.0,
-            cookies_saved: Instant::now(),
+            saved: Instant::now(),
             cookies_failed: false,
+            history_failed: false,
+            library: Library::default(),
+            library_panel: None,
+            seen: HashMap::new(),
+            suggestions: None,
+            address_rect: egui::Rect::NOTHING,
+            suggestions_rect: egui::Rect::NOTHING,
             downloads: storage::downloads_dir(),
             open_window: launch::open_window,
             notice: None,
@@ -172,39 +206,199 @@ impl BrowserApp {
                 "Search with {} or enter an address",
                 self.settings.search_engine.name()
             );
-            let address_width = ui.available_width() - SETTINGS_WIDTH - ui.spacing().item_spacing.x;
+            let buttons = 3.0 * (BUTTON_WIDTH + ui.spacing().item_spacing.x);
+            let address_width = (ui.available_width() - buttons).max(40.0);
+            let mut chosen = None;
+            if let Some(suggestions) = &mut self.suggestions {
+                suggestions.handle_keys(ui.ctx());
+                chosen = suggestions.pressed(ui.ctx()).map(str::to_owned);
+            }
             let response = ui.add_sized(
                 [address_width, 24.0],
                 egui::TextEdit::singleline(&mut self.address).hint_text(hint),
             );
+            self.address_rect = response.rect;
             if std::mem::take(&mut self.focus_address) {
                 response.request_focus();
             }
             self.select_address_on_focus(ui, &response);
             let is_validated =
                 response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if is_validated && !self.address.trim().is_empty() {
+            if is_validated && let Some(suggestions) = &self.suggestions {
+                chosen = suggestions.highlighted().map(str::to_owned);
+            }
+            if chosen.is_none() && is_validated && !self.address.trim().is_empty() {
                 let engine = self.engine_choice();
-                let url = address::resolve(&self.address, engine);
+                chosen = Some(address::resolve(&self.address, engine));
+            }
+            if let Some(url) = chosen {
+                response.surrender_focus();
+                self.suggestions = None;
                 self.error = self.engine.load_url(&url).err().map(|e| e.to_string());
                 // Let the user correct a mistake instead of typing everything again.
                 self.focus_page = self.error.is_none();
                 self.focus_address = self.error.is_some();
             } else if !response.has_focus() {
+                self.suggestions = None;
                 self.error = None;
-                if let Some(url) = state.url {
+                if let Some(url) = state.url.clone() {
                     self.address = displayed_address(url);
                 }
+            } else if response.changed() {
+                let pages = self.library.suggest(&self.address, MAX_SUGGESTIONS);
+                self.suggestions = Suggestions::new(pages);
             }
 
+            self.star(ui, &state);
+            let button = icon_button(LIBRARY_ICON).selected(self.library_panel.is_some());
+            let button = ui.add(button).on_hover_text("Favorites and history");
+            if button.clicked() {
+                self.toggle_library(Section::Favorites);
+            }
             let button = icon_button(SETTINGS_ICON).selected(self.settings_open);
             let button = ui.add(button).on_hover_text("Settings");
             if button.clicked() {
                 self.settings_open = !self.settings_open;
+                self.library_panel = None;
             }
         });
         if let Some(error) = &self.error {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
+    }
+
+    fn star(&mut self, ui: &mut egui::Ui, state: &PageState) {
+        let url = state.url.as_deref().unwrap_or_default();
+        let is_favorite = self.library.is_favorite(url);
+        let button = egui_pages::star_button(ui, is_favorite, Library::is_page(url));
+        let button = button.on_hover_text(if is_favorite {
+            "Remove from favorites"
+        } else {
+            "Add to favorites"
+        });
+        if button.clicked() {
+            if is_favorite {
+                self.remove_favorite(url);
+            } else {
+                self.add_favorite(state);
+            }
+        }
+    }
+
+    fn add_favorite(&mut self, state: &PageState) {
+        let url = state.url.as_deref().unwrap_or_default();
+        if !Library::is_page(url) {
+            return;
+        }
+        let title = state.title.as_deref().unwrap_or_default();
+        let message = match self.library.add_favorite(url, title) {
+            Ok(()) => "Added to favorites".to_owned(),
+            Err(error) => format!("Could not save the favorites: {error}"),
+        };
+        self.notify(message);
+    }
+
+    fn remove_favorite(&mut self, url: &str) {
+        let message = match self.library.remove_favorite(url) {
+            Ok(()) => "Removed from favorites".to_owned(),
+            Err(error) => format!("Could not save the favorites: {error}"),
+        };
+        self.notify(message);
+    }
+
+    fn clear_history(&mut self) {
+        let message = match self.library.clear_history() {
+            Ok(()) => "History cleared".to_owned(),
+            Err(error) => format!("Could not clear the history: {error}"),
+        };
+        self.notify(message);
+    }
+
+    /// Opens the panel, moves it to another section, or closes it if it is already there.
+    fn toggle_library(&mut self, section: Section) {
+        self.settings_open = false;
+        match &mut self.library_panel {
+            Some(panel) if panel.section != section => panel.section = section,
+            Some(_) => {
+                self.library_panel = None;
+                self.focus_page = true;
+            }
+            None => {
+                self.library.reload_favorites();
+                self.save_history();
+                self.library_panel = Some(LibraryPanel::new(section));
+            }
+        }
+    }
+
+    fn show_library(&mut self, ctx: &egui::Context, page: egui::Rect) {
+        let Some(panel) = &mut self.library_panel else {
+            return;
+        };
+        let history = if self.private {
+            HistoryState::Private
+        } else if self.settings.keep_history {
+            HistoryState::On
+        } else {
+            HistoryState::Off
+        };
+        match panel.show(ctx, page, &self.library, history) {
+            None => {}
+            Some(LibraryAction::Close) => {
+                self.library_panel = None;
+                self.focus_page = true;
+            }
+            Some(LibraryAction::Open { url, new_tab }) => {
+                if new_tab {
+                    self.engine.open_tab();
+                }
+                if let Err(error) = self.engine.load_url(&url) {
+                    self.notify(error.to_string());
+                }
+                self.library_panel = None;
+                self.focus_page = true;
+            }
+            Some(LibraryAction::RemoveFavorite(url)) => self.remove_favorite(&url),
+            Some(LibraryAction::RemoveVisit(url)) => {
+                self.library.remove_visit(&url);
+                self.save_history();
+            }
+            Some(LibraryAction::ClearHistory) => self.clear_history(),
+        }
+    }
+
+    /// Adds the pages that were just opened to the history, whatever tab they are in.
+    fn record_visits(&mut self, tabs: &[Tab]) {
+        self.seen
+            .retain(|id, _| tabs.iter().any(|tab| tab.id == *id));
+        let is_kept = self.settings.keep_history && !self.private;
+        for tab in tabs {
+            let url = tab.url.as_deref().unwrap_or_default();
+            let title = tab.title.as_deref().unwrap_or_default();
+            if self.seen.get(&tab.id).is_none_or(|seen| seen.url != url) {
+                let page = SeenPage {
+                    url: url.to_owned(),
+                    title: String::new(),
+                    since: Instant::now(),
+                    is_visited: false,
+                };
+                self.seen.insert(tab.id, page);
+            }
+            let Some(seen) = self.seen.get_mut(&tab.id) else {
+                continue;
+            };
+            // Until then, it may only lead to another page, and have the title of the last one.
+            let is_ready = !tab.loading || seen.since.elapsed() >= VISIT_DELAY;
+            if !is_ready || (seen.is_visited && seen.title == title) {
+                continue;
+            }
+            let is_new = !std::mem::replace(&mut seen.is_visited, true);
+            title.clone_into(&mut seen.title);
+            if is_kept && is_new {
+                self.library.record_visit(url, title);
+            } else if is_kept {
+                self.library.update_title(url, title);
+            }
         }
     }
 
@@ -283,16 +477,27 @@ impl BrowserApp {
     }
 
     /// Now and then, in case Brisane does not end normally.
-    fn save_cookies(&mut self) {
-        if self.cookies_saved.elapsed() >= COOKIES_INTERVAL {
+    fn save_regularly(&mut self) {
+        if self.saved.elapsed() >= SAVE_INTERVAL {
             // Another window may have been told to stop keeping them.
             self.engine_choice();
             self.keep_cookies();
+            self.save_history();
+            self.library.reload_favorites();
+            self.saved = Instant::now();
+        }
+    }
+
+    fn save_history(&mut self) {
+        // Once is enough: it would fail again each time.
+        if let Err(error) = self.library.save_history()
+            && !std::mem::replace(&mut self.history_failed, true)
+        {
+            self.notify(format!("Could not save the history: {error}"));
         }
     }
 
     fn keep_cookies(&mut self) {
-        self.cookies_saved = Instant::now();
         let result = self.engine.keep_cookies(self.settings.keep_cookies);
         // Once is enough: it would fail again each time.
         if let Err(error) = result
@@ -346,6 +551,9 @@ impl BrowserApp {
                 Err(error) => format!("Could not clear the cookies: {error}"),
             };
             self.notify(message);
+        }
+        if outcome.clear_history {
+            self.clear_history();
         }
         if settings != self.settings {
             self.settings = settings;
@@ -434,6 +642,18 @@ impl BrowserApp {
         let pressed = |modifiers, key| ctx.input_mut(|input| input.consume_key(modifiers, key));
         // Those with Shift come first: egui ignores extra Shift keys when matching.
         let shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        // Same as the other browsers.
+        for (modifiers, key, section) in [
+            (shift, Key::O, Section::Favorites),
+            (Modifiers::COMMAND, Key::H, Section::History),
+        ] {
+            if pressed(modifiers, key) {
+                self.toggle_library(section);
+            }
+        }
+        if pressed(Modifiers::COMMAND, Key::D) {
+            self.add_favorite(&self.engine.state());
+        }
         for (modifiers, private) in [(shift, true), (Modifiers::COMMAND, false)] {
             if pressed(modifiers, Key::N) {
                 self.launch(private, None);
@@ -489,6 +709,7 @@ impl BrowserApp {
 
     fn tab_strip(&mut self, ui: &mut egui::Ui) {
         let tabs = self.engine.tabs();
+        self.record_visits(&tabs);
         let active = self.engine.active_tab();
         let shortcut = egui_tabs::shortcut(ui.ctx(), &tabs, active);
         let clicked = egui::Panel::top("tabs")
@@ -513,6 +734,8 @@ impl BrowserApp {
             let url = self.engine.state().url.unwrap_or_default();
             self.address = displayed_address(url);
             self.error = None;
+            self.suggestions = None;
+            self.library_panel = None;
             self.select_popup = None;
             self.menu_popup = None;
             self.dialog = None;
@@ -530,7 +753,7 @@ impl BrowserApp {
             self.engine.poll();
         }
         self.handle_requests(ui.ctx());
-        self.save_cookies();
+        self.save_regularly();
         self.apply_settings(ui.ctx());
         self.navigation_shortcuts(ui.ctx());
         self.zoom_with_wheel(ui.ctx());
@@ -593,6 +816,12 @@ impl BrowserApp {
         self.show_context_menu(ui.ctx(), rect, scale);
         self.show_dialog(ui.ctx(), rect);
         self.show_settings(ui.ctx(), rect);
+        self.show_library(ui.ctx(), rect);
+        self.suggestions_rect = egui::Rect::NOTHING;
+        if let Some(suggestions) = &mut self.suggestions {
+            suggestions.show(ui.ctx(), self.address_rect);
+            self.suggestions_rect = suggestions.rect();
+        }
         self.show_notice(ui.ctx(), rect);
     }
 
@@ -678,14 +907,16 @@ impl BrowserApp {
         // An open list or menu takes over the input. It is drawn over the page, so egui takes the
         // focus away from the page when an option is clicked. Keep it: Servo closes the list and
         // ignores the choice as soon as the element loses the focus.
-        let list_open =
-            self.select_popup.is_some() || self.menu_popup.is_some() || self.settings_open;
-        // The panel has text fields: the page must not take the focus from them.
-        let dialog_open = self.dialog.is_some() || self.settings_open;
+        let panel_open = self.settings_open || self.library_panel.is_some();
+        let list_open = self.select_popup.is_some() || self.menu_popup.is_some() || panel_open;
+        // The panels have text fields: the page must not take the focus from them.
+        let dialog_open = self.dialog.is_some() || panel_open;
+        // The page is still there behind the suggestions, and must not notice them.
+        let covered = self.suggestions_rect;
         let pressed_on_page = ui.input(|i| {
             i.events.iter().any(|event| {
                 matches!(event, egui::Event::PointerButton { pos, pressed, .. }
-                    if rect.contains(*pos) && (*pressed || list_open))
+                    if rect.contains(*pos) && !covered.contains(*pos) && (*pressed || list_open))
             })
         });
         if !dialog_open && (pressed_on_page || std::mem::take(&mut self.focus_page)) {
@@ -711,6 +942,8 @@ impl BrowserApp {
         let events = ui.input(|i| {
             let mut events = i.events.clone();
             events.retain(|event| !is_zoom(event));
+            let pointer = i.pointer.latest_pos();
+            events.retain(|event| is_release(event) || !is_over(event, covered, pointer));
             if list_open || dialog_open {
                 events.retain(|event| {
                     let popup = self.menu_popup.as_ref();
@@ -762,6 +995,17 @@ fn displayed_address(url: String) -> String {
     }
 }
 
+/// Whether the event comes from the pointer while it is in `area`.
+fn is_over(event: &egui::Event, area: egui::Rect, pointer: Option<egui::Pos2>) -> bool {
+    match event {
+        egui::Event::PointerMoved(position)
+        | egui::Event::PointerButton { pos: position, .. }
+        | egui::Event::Touch { pos: position, .. } => area.contains(*position),
+        egui::Event::MouseWheel { .. } => pointer.is_some_and(|position| area.contains(position)),
+        _ => false,
+    }
+}
+
 /// Turning the wheel with Ctrl changes the zoom instead of scrolling.
 fn is_zoom(event: &egui::Event) -> bool {
     matches!(event, egui::Event::MouseWheel { modifiers, .. } if modifiers.command)
@@ -785,6 +1029,7 @@ impl eframe::App for BrowserApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.engine_choice();
         self.keep_cookies();
+        self.save_history();
     }
 }
 
@@ -808,6 +1053,9 @@ mod tests {
         lost_focus: bool,
         crashed: bool,
         security: Security,
+        /// Page of every tab.
+        url: Option<String>,
+        title: Option<String>,
         /// Extra tabs, besides tab 0.
         tabs: Vec<u64>,
         active: u64,
@@ -853,7 +1101,7 @@ mod tests {
         fn tabs(&self) -> Vec<Tab> {
             let tab = |id| Tab {
                 id: TabId(id),
-                url: None,
+                url: self.0.borrow().url.clone(),
                 title: Some(format!("tab {id}")),
                 loading: self.0.borrow().loading,
             };
@@ -937,6 +1185,8 @@ mod tests {
             PageState {
                 security: self.0.borrow().security,
                 crashed: self.0.borrow().crashed,
+                url: self.0.borrow().url.clone(),
+                title: self.0.borrow().title.clone(),
                 ..PageState::default()
             }
         }
@@ -1602,7 +1852,7 @@ mod tests {
     fn cookies_are_kept_unless_told_otherwise() {
         let mut harness = Harness::new();
         harness.log.borrow_mut().cookies_kept.clear();
-        harness.app.cookies_saved -= COOKIES_INTERVAL;
+        harness.app.saved -= SAVE_INTERVAL;
         harness.frame(vec![]);
         harness.frame(vec![]);
         assert_eq!(harness.log.borrow().cookies_kept, [true]);
@@ -1760,5 +2010,168 @@ mod tests {
         assert!(!harness.log.borrow().focused);
         assert_eq!(harness.log.borrow_mut().take_pressed_keys(), []);
         assert_eq!(harness.app.address, "a");
+    }
+
+    /// Types in the address bar of a window that knows two pages.
+    fn type_address(text: &str) -> Harness {
+        let mut harness = Harness::new();
+        let library = &mut harness.app.library;
+        library.record_visit("https://rust.example/", "Rust");
+        library.record_visit("https://news.example/rust", "News");
+        harness.click(400.0, TOOLBAR);
+        harness.frame(vec![egui::Event::Text(text.to_owned())]);
+        harness.frame(vec![]);
+        harness.log.borrow_mut().input.clear();
+        harness
+    }
+
+    #[test]
+    fn a_suggestion_is_chosen_with_the_keyboard() {
+        let mut harness = type_address("rust");
+        assert!(harness.text().contains("https://news.example/rust"));
+        harness.press(egui::Key::ArrowDown);
+        harness.press(egui::Key::ArrowDown);
+        harness.press(egui::Key::Enter);
+        assert_eq!(harness.log.borrow().loaded, ["https://news.example/rust"]);
+        assert!(harness.app.suggestions.is_none());
+        assert!(harness.log.borrow().focused);
+    }
+
+    #[test]
+    fn typing_an_address_does_not_open_a_suggestion() {
+        let mut harness = type_address("rust.example/a");
+        harness.press(egui::Key::Enter);
+        assert_eq!(harness.log.borrow().loaded, ["https://rust.example/a"]);
+
+        // Past the last suggestion, back to what was typed.
+        let mut harness = type_address("news.ex");
+        harness.press(egui::Key::ArrowDown);
+        harness.press(egui::Key::ArrowDown);
+        harness.press(egui::Key::Enter);
+        assert_eq!(harness.log.borrow().loaded, ["https://news.ex"]);
+    }
+
+    #[test]
+    fn a_suggestion_is_chosen_with_a_click_the_page_does_not_see() {
+        let mut harness = type_address("rust");
+        let position = harness.position_of("https://news.example/rust");
+        harness.click(position.x, position.y);
+        harness.frame(vec![]);
+        let log = harness.log.borrow();
+        assert_eq!(log.loaded, ["https://news.example/rust"]);
+        let is_press = |event: &InputEvent| {
+            matches!(
+                event,
+                InputEvent::MouseButton { pressed: true, .. } | InputEvent::MouseMoved(_)
+            )
+        };
+        let seen: Vec<_> = log.input.iter().filter(|event| is_press(event)).collect();
+        // The list is gone when the button is released: only then is the pointer over the page.
+        assert!(
+            !seen
+                .iter()
+                .any(|event| matches!(event, InputEvent::MouseButton { .. })),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn suggestions_are_dismissed_by_escape_or_a_click_elsewhere() {
+        let mut harness = type_address("rust");
+        harness.press(egui::Key::Escape);
+        assert!(harness.app.suggestions.is_none());
+
+        let mut harness = type_address("rust");
+        harness.click(700.0, 500.0);
+        assert!(harness.app.suggestions.is_none());
+        assert!(harness.log.borrow().focused);
+        assert!(harness.log.borrow().loaded.is_empty());
+    }
+
+    #[test]
+    fn opened_pages_are_added_to_the_history() {
+        let mut harness = Harness::new();
+        let visit = |harness: &mut Harness, url: &str| {
+            harness.log.borrow_mut().url = Some(url.to_owned());
+            harness.frame(vec![]);
+            harness.frame(vec![]);
+        };
+        visit(&mut harness, "about:blank");
+        assert!(harness.app.library.history().is_empty());
+        visit(&mut harness, "https://a.example/");
+        assert_eq!(harness.app.library.history()[0].count, 1);
+        assert_eq!(harness.app.library.history()[0].page.title, "tab 0");
+
+        // Not before knowing where the page leads.
+        harness.log.borrow_mut().loading = true;
+        visit(&mut harness, "https://redirect.example/");
+        harness.log.borrow_mut().loading = false;
+        visit(&mut harness, "https://b.example/");
+        assert_eq!(harness.app.library.history().len(), 2);
+
+        harness.app.settings.keep_history = false;
+        visit(&mut harness, "https://c.example/");
+        harness.app.settings.keep_history = true;
+        harness.app.private = true;
+        visit(&mut harness, "https://d.example/");
+        harness.app.private = false;
+        // Turning it on again does not reveal the page that is still open.
+        harness.frame(vec![]);
+        assert_eq!(harness.app.library.history().len(), 2);
+    }
+
+    #[test]
+    fn favorites_are_added_from_the_toolbar_or_the_keyboard() {
+        let mut harness = Harness::new();
+        // A blank page cannot be added.
+        harness.press_with(egui::Key::D, egui::Modifiers::COMMAND);
+        assert!(harness.app.library.favorites().is_empty());
+
+        harness.log.borrow_mut().url = Some("https://a.example/".to_owned());
+        harness.log.borrow_mut().title = Some("A page".to_owned());
+        for _ in 0..2 {
+            harness.press_with(egui::Key::D, egui::Modifiers::COMMAND);
+            assert_eq!(harness.app.library.favorites()[0].title, "A page");
+            assert_eq!(harness.app.library.favorites().len(), 1);
+        }
+        let star = harness.app.address_rect.right_center() + egui::vec2(18.0, 0.0);
+        harness.click(star.x, star.y);
+        assert!(harness.app.library.favorites().is_empty());
+        harness.click(star.x, star.y);
+        assert_eq!(harness.app.library.favorites().len(), 1);
+    }
+
+    #[test]
+    fn pages_are_opened_and_removed_from_the_panel() {
+        let mut harness = Harness::new();
+        harness.click(700.0, 500.0);
+        harness.app.library.record_visit("https://a.example/", "A");
+        harness.app.library.record_visit("https://b.example/", "B");
+        harness.press_with(egui::Key::H, egui::Modifiers::COMMAND);
+        for _ in 0..2 {
+            harness.frame(vec![]);
+        }
+        harness.log.borrow_mut().input.clear();
+        // The search is ready to be typed in.
+        harness.frame(vec![egui::Event::Text("b.ex".to_owned())]);
+        harness.frame(vec![]);
+        let text = harness.text();
+        assert!(text.contains("https://b.example/") && !text.contains("https://a.example/"));
+        let row = harness.position_of("https://b.example/");
+        harness.click(row.x, row.y);
+        assert_eq!(harness.log.borrow().loaded, ["https://b.example/"]);
+        assert!(harness.app.library_panel.is_none());
+        assert_eq!(harness.log.borrow_mut().take_pressed_keys(), []);
+
+        harness.press_with(egui::Key::H, egui::Modifiers::COMMAND);
+        for _ in 0..2 {
+            harness.frame(vec![]);
+        }
+        let clear = harness.position_of("Clear history");
+        harness.click(clear.x, clear.y);
+        assert!(harness.app.library.history().is_empty());
+        assert!(harness.text().contains("No page visited yet"));
+        harness.press(egui::Key::Escape);
+        assert!(harness.app.library_panel.is_none());
     }
 }

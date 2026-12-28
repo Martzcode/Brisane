@@ -19,6 +19,8 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::storage::create_private_directory;
+
 const EMPTY_DATABASE: &[u8] = include_bytes!("empty_http_cache.sqlite3");
 /// The number has to change when Servo changes the format of what it stores.
 const DATABASE_NAME: &str = "http-cache-1.sqlite3";
@@ -79,16 +81,6 @@ fn remove_database(database: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// The cache tells which sites were visited: keep it from the other users of the machine. On
-/// Windows, the profile of the user is already private.
-pub(super) fn create_private_directory(directory: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(directory)
 }
 
 #[cfg(test)]
