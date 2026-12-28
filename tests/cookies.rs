@@ -64,12 +64,20 @@ mod windows {
             engine.load_url(&url).expect("load_url");
             // The sign-in page redirects there.
             let shown = url.replace("/account/sign-in", "/done");
+            let host = url.split('/').nth(2).unwrap_or_default();
+            let shown_path = if path == "/account/sign-in" {
+                "/done"
+            } else {
+                path
+            };
+            let expected = format!("got {host}{shown_path}:");
             let start = Instant::now();
             loop {
                 engine.poll_until(Instant::now() + Duration::from_millis(16));
                 let state = engine.state();
                 if let Some(title) = state.title.filter(|_| state.url.as_ref() == Some(&shown))
-                    && let Some(cookies) = title.strip_prefix("got:")
+                    // The title of the previous page can stay for a moment.
+                    && let Some(cookies) = title.strip_prefix(&expected)
                 {
                     return cookies.to_owned();
                 }
@@ -138,7 +146,16 @@ mod windows {
         });
         let mut cookies: Vec<&str> = header.unwrap_or_default().split("; ").collect();
         cookies.sort_unstable();
-        let page = format!("<!DOCTYPE html><title>got:{}</title>", cookies.join("; "));
+        let path = request.split(' ').nth(1).unwrap_or_default();
+        let host = request.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("host").then_some(value.trim())
+        });
+        let page = format!(
+            "<!DOCTYPE html><title>got {}{path}:{}</title>",
+            host.unwrap_or_default(),
+            cookies.join("; ")
+        );
         format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
              Cache-Control: no-store\r\nConnection: close\r\n\r\n{page}",
