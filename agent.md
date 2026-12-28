@@ -8,6 +8,8 @@
 - Les branches doivent exister en ligne (sur `origin`), pas seulement en local : pousser la branche dès sa création (`git push -u origin <branche>`), puis après chaque commit.
 - Attendre la validation des modifications par l'utilisateur avant d'ouvrir une PR et avant tout merge.
 - Une fois les modifications validées par l'utilisateur, enchaîner sans redemander de validation : PR, merge, puis push de `main`.
+- À chaque bug corrigé, ajouter une entrée détaillée dans `docs/bugs.md` (symptôme, cause, correction, vérification), dans la même branche que la correction et en suivant le modèle du document. Un bug dont la cause reste inconnue y est noté aussi.
+- Avant de chercher la cause d'un bug, consulter `docs/bugs.md` : il a peut-être déjà été rencontré.
 
 ## Projet
 
