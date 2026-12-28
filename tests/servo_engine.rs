@@ -41,6 +41,23 @@ for (const type of ["copy", "cut", "paste"]) {
 }
 addEventListener("scroll", () => document.title = "scrolled " + (scrollY > 0));
 </script></body></html>"#;
+/// Squares of 40 pixels: icons made with masks, then colors multiplied with each other.
+const DRAWING_PAGE: &str = r#"<!DOCTYPE html><html><head><title>drawing</title><style>
+body { margin: 0; background: white }
+div { position: absolute; top: 0; width: 40px; height: 40px; background-color: #0000ff }
+.half { mask-image: url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M0 0h10v20H0z"/></svg>');
+  mask-size: 40px; mask-repeat: no-repeat }
+.prefixed { -webkit-mask: url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="20" height="40"><path fill="red" d="M0 0h20v40H0z"/></svg>') right / 20px 40px no-repeat }
+.gradient { mask: linear-gradient(black, black) 0 0 / 20px 40px no-repeat }
+.missing { mask-image: url("/missing.png") }
+</style></head><body>
+<div class="half"></div>
+<div class="prefixed" style="left:40px"></div>
+<div class="gradient" style="left:80px;background-color:#00ff0080"></div>
+<div class="missing" style="left:120px"></div>
+<div style="left:160px;background-color:#ffff00">
+<div style="background-color:#00ffff;mix-blend-mode:multiply"></div></div>
+</body></html>"#;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Serves `INPUT_PAGE` on `/input` and `PAGE` elsewhere, on a free local port. Returns the URL
@@ -64,6 +81,8 @@ fn serve_page() -> String {
                     PREFERENCES_PAGE
                 } else if buf[..read].starts_with(b"GET /fonts ") {
                     FONT_PAGE
+                } else if buf[..read].starts_with(b"GET /drawing ") {
+                    DRAWING_PAGE
                 } else if buf[..read].starts_with(b"GET /dialogs ") {
                     DIALOG_PAGE
                 } else {
@@ -260,6 +279,33 @@ fn center_pixel(engine: &mut dyn WebEngine) -> Option<[u8; 4]> {
     let frame = engine.take_frame()?;
     let center = ((frame.height / 2 * frame.width + frame.width / 2) * 4) as usize;
     frame.rgba[center..center + 4].try_into().ok()
+}
+
+/// Used to display squares instead of icons, and to crash some Intel drivers when multiplying.
+fn check_drawing(engine: &mut ServoEngine, root: &str) {
+    const WHITE: [u8; 3] = [255; 3];
+    const BLUE: [u8; 3] = [0, 0, 255];
+    engine
+        .load_url(&format!("{root}drawing"))
+        .expect("load_url");
+    wait_for_title(engine, "drawing");
+    wait_until(engine, "the drawings", |engine| {
+        engine.request_frame();
+        let Some(frame) = engine.take_frame() else {
+            return false;
+        };
+        let colors = [10, 30, 50, 70, 90, 110, 140, 180].map(|x| {
+            let pixel = (20 * frame.width as usize + x) * 4;
+            [0, 1, 2].map(|part| frame.rgba[pixel + part])
+        });
+        // Half transparent, rounded in a way or the other.
+        let light = [
+            colors[4][0].clamp(126, 128),
+            255,
+            colors[4][2].clamp(126, 128),
+        ];
+        colors == [BLUE, WHITE, WHITE, BLUE, light, WHITE, WHITE, [0, 255, 0]]
+    });
 }
 
 /// Expects `INPUT_PAGE` in the only tab. Ends with a single blank tab.
@@ -534,6 +580,9 @@ fn main() {
         rgba[center..center + 4] == [255, 0, 0, 255]
     });
 
+    check_drawing(&mut engine, &url);
+    engine.load_url(&url).expect("load_url");
+    wait_for_title(&mut engine, TITLE);
     check_input(&mut engine, &url);
 
     engine.load_url(&format!("{url}input")).expect("load_url");
