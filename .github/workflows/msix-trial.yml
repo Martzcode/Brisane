@@ -7,47 +7,6 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 jobs:
-  published:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2022, windows-2025]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-    steps:
-      - name: Install and open the published package
-        shell: powershell
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download --repo Martzcode/Brisane -p '*.msix' -p '*.cer' -p '*.exe' -D published
-          Import-Certificate (Get-Item published\*.cer) -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
-          Add-AppxPackage (Get-Item published\*.msix)
-          $package = Get-AppxPackage *Brisane*
-          $package | Format-List Name, Version, PackageFamilyName, InstallLocation, SignatureKind, Status
-          icacls $package.InstallLocation
-          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-          function Show-State($label) {
-            "=== $label"
-            Get-CimInstance Win32_Process | Where-Object Name -like 'brisane*' | ForEach-Object { "$($_.ProcessId) <- $($_.ParentProcessId) $($_.ExecutablePath) $($_.CommandLine)" }
-            $all = [Windows.Automation.Condition]::TrueCondition
-            foreach ($window in [Windows.Automation.AutomationElement]::RootElement.FindAll('Children', $all)) {
-              $name = try { (Get-Process -Id $window.Current.ProcessId).ProcessName } catch { '' }
-              if ($name -like 'brisane*') {
-                "window: $($window.Current.Name)"
-                $window.FindAll('Descendants', $all) | ForEach-Object { "  $($_.Current.Name)" }
-              }
-            }
-            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 2 } -MaxEvents 5 -ErrorAction SilentlyContinue | Where-Object Message -like '*brisane*' | Format-List Message
-          }
-          Start-Process "shell:AppsFolder\$($package.PackageFamilyName)!Brisane"
-          Start-Sleep 12
-          Show-State 'installed package'
-          Get-Process brisane* -ErrorAction SilentlyContinue | Stop-Process -Force
-          Start-Process (Get-Item published\*.exe).FullName
-          Start-Sleep 12
-          Show-State 'portable program'
-
   # Same name as in the release workflow, to read its cache.
   windows:
     runs-on: windows-latest
@@ -64,11 +23,18 @@ jobs:
         run: cargo test --release --locked --test sandbox --no-run
       - name: Run it from a package
         shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $publisher = 'CN=Brisane test'
           New-Item -ItemType Directory layout\Assets, C:\trial | Out-Null
           $program = Get-Item target\release\deps\sandbox-*.exe | Select-Object -First 1
           Copy-Item $program layout\brisane.exe
+          # Software OpenGL, for this trial only.
+          gh release download 26.3.3 --repo pal1000/mesa-dist-win -p mesa3d-26.3.3-release-msvc.7z -D mesa
+          if ((Get-FileHash mesa\*.7z).Hash -ne '13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c') { throw 'unexpected file' }
+          7z x (Get-Item mesa\*.7z) -omesa\files -y | Select-Object -Last 3
+          Copy-Item mesa\files\x64\opengl32.dll, mesa\files\x64\libgallium_wgl.dll layout
           Add-Type -AssemblyName System.Drawing
           foreach ($logo in 'StoreLogo', 'Square44x44Logo', 'Square150x150Logo') {
             $image = New-Object System.Drawing.Bitmap 50, 50
@@ -85,7 +51,6 @@ jobs:
           $package = Get-AppxPackage Brisane.Test
           $package | Format-List PackageFamilyName, InstallLocation, Status
           Set-Content -Encoding ascii C:\trial\run.cmd @"
-          set BRISANE_TEST_WITHOUT_ENGINE=1
           set RUST_BACKTRACE=1
           "$($package.InstallLocation)\brisane.exe" --nocapture > C:\trial\output.txt 2>&1
           echo exit %errorlevel% >> C:\trial\output.txt
@@ -95,6 +60,5 @@ jobs:
           for ($i = 0; $i -lt 60 -and -not (Test-Path C:\trial\done.txt); $i++) { Start-Sleep 1 }
           Get-Content C:\trial\output.txt
           '=== same program, outside of the package'
-          $env:BRISANE_TEST_WITHOUT_ENGINE = '1'
           & layout\brisane.exe
           "exit $LASTEXITCODE"
