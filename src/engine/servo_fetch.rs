@@ -1,4 +1,4 @@
-//! Downloads through Servo, so that they use its cookies, its cache and its security checks.
+//! Reads files through Servo, so that they use its cookies, its cache and its security checks.
 //!
 //! A hidden page is opened at the address of the file, but gets an empty document instead of the
 //! actual content: nothing from the site runs. Being on the same site, this document is allowed to
@@ -13,6 +13,8 @@ use servo::{
     WebViewBuilder, WebViewDelegate,
 };
 use url::Url;
+
+use crate::downloads::decode_base64;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -51,7 +53,7 @@ image.onload = () => {
 };
 image.src = location.href;
 "#;
-const ENCODE: &str = r#"
+pub(super) const ENCODE: &str = r#"
 function encode(bytes) {
     let text = "";
     for (let i = 0; i < bytes.length; i += 32768)
@@ -183,29 +185,6 @@ fn parse_reply(reply: &str) -> Option<Fetched> {
     })
 }
 
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
-    let text = text.trim_end_matches('=').as_bytes();
-    let mut decoded = Vec::with_capacity(text.len() / 4 * 3 + 2);
-    let (mut buffer, mut bits) = (0u32, 0);
-    for &c in text {
-        let value = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        buffer = buffer << 6 | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            decoded.push((buffer >> bits) as u8);
-        }
-    }
-    Some(decoded)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,6 +197,5 @@ mod tests {
         assert_eq!(fetched.content, [0, 255, 16, 97]);
         assert_eq!(parse_reply("failed"), None);
         assert_eq!(parse_reply("\n0\n0\n$$"), None);
-        assert_eq!(decode_base64(""), Some(vec![]));
     }
 }

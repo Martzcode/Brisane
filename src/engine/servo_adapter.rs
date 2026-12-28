@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -13,23 +14,25 @@ use dpi::PhysicalSize;
 use servo::{
     Code, ContextMenuAction, ContextMenuElementInformationFlags, CookieSource,
     CreateNewWebViewRequest, DeviceIntRect, DeviceIntSize, DevicePoint, EmbedderControl,
-    EmbedderControlId, JSValue, JavaScriptEvaluationError, KeyState, KeyboardEvent, LoadStatus,
-    Location, MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent,
-    NamedKey, NavigationRequest, Preferences, RenderingContext, SelectElement, SelectElementOption,
-    SelectElementOptionOrOptgroup, Servo, ServoBuilder, SimpleDialog, SoftwareRenderingContext,
-    StorageType, WebResourceLoad, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
-    WebViewPoint, WheelDelta, WheelEvent, WheelMode,
+    EmbedderControlId, FilePicker, JSValue, JavaScriptEvaluationError, KeyState, KeyboardEvent,
+    LoadStatus, Location, MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent,
+    MouseMoveEvent, NamedKey, NavigationRequest, Preferences, RenderingContext, SelectElement,
+    SelectElementOption, SelectElementOptionOrOptgroup, Servo, ServoBuilder, SimpleDialog,
+    SoftwareRenderingContext, StorageType, UserContentManager, UserScript, WebResourceLoad,
+    WebView, WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint, WheelDelta, WheelEvent,
+    WheelMode,
 };
 use url::{Host, Url};
 
 use super::cookies::{CookieFile, CookieKey, Cookies, SavedCookie};
 use super::http_cache::HttpCacheFiles;
+use super::servo_downloads::{self, Asked, Incoming, PageFile, PageRead, Progress};
 use super::servo_fetch::{self, Fetch, FetchKind, Fetched};
 use super::{
-    ContextAction, ContextMenu, ContextMenuItem, ContextTarget, Cursor, Dialog, DialogAnswer,
-    DialogKind, EngineError, EngineRequest, Frame, InputEvent, Key, Modifiers, MouseButton,
-    PageState, Point, Security, SelectItem, SelectMenu, SelectOption, Tab, TabId, Waker, WebEngine,
-    validate_url,
+    Content, ContextAction, ContextMenu, ContextMenuItem, ContextTarget, Cursor, Dialog,
+    DialogAnswer, DialogKind, EngineError, EngineRequest, FileRequest, Frame, InputEvent, Key,
+    Modifiers, MouseButton, PageState, Point, Security, SelectItem, SelectMenu, SelectOption, Tab,
+    TabId, Waker, WebEngine, validate_url,
 };
 use crate::{downloads, lifeline, sandbox, secret};
 
@@ -41,6 +44,8 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const EARLY_CLOSE: Duration = Duration::from_millis(100);
 /// How long after an action of the user a page may open a tab.
 const POPUP_DELAY: Duration = Duration::from_secs(5);
+/// How many files pages can save until the next action of the user.
+const MAX_DOWNLOADS: u32 = 5;
 /// Title of the page Servo shows instead of a site with an invalid certificate.
 const CERTIFICATE_ERROR_TITLE: &str = "Certificate error";
 
@@ -180,7 +185,6 @@ struct PageSource {
 
 /// What to do with a file once it is downloaded.
 enum FetchPurpose {
-    Save { title: Option<String> },
     CopyImage,
     ViewSource,
 }
@@ -211,10 +215,11 @@ impl ServoTab {
 
     fn is_loading(&self) -> bool {
         self.pending_load.is_some()
-            || !matches!(
-                self.webview.load_status(),
-                LoadStatus::Complete | LoadStatus::Stopped
-            )
+            || !self.delegate.is_file.get()
+                && !matches!(
+                    self.webview.load_status(),
+                    LoadStatus::Complete | LoadStatus::Stopped
+                )
     }
 }
 
@@ -231,6 +236,26 @@ struct Shared {
     /// Origins whose certificate was refused at least once since startup.
     bad_certificates: RefCell<HashSet<String>>,
     contacted: RefCell<Contacted>,
+    /// How many files pages may still save.
+    downloads_left: Cell<u32>,
+    /// Files made by the pages, that they asked to save.
+    page_files: RefCell<Vec<(WebView, PageFile)>>,
+    file_picker: RefCell<Option<(FilePicker, Rc<FileRequest>)>>,
+    page_scripts: Rc<UserContentManager>,
+}
+
+impl Shared {
+    /// To be called when the user does something in the page, or opens one.
+    fn note_action(&self) {
+        self.last_action.set(Some(Instant::now()));
+        self.downloads_left.set(MAX_DOWNLOADS);
+    }
+
+    /// Whether the user did something recently. True only once for each action.
+    fn use_action(&self) -> bool {
+        let recent = |action: Instant| action.elapsed() < POPUP_DELAY;
+        self.last_action.take().is_some_and(recent)
+    }
 }
 
 struct Delegate {
@@ -246,6 +271,9 @@ struct Delegate {
     /// Message boxes opened by the page since it was loaded.
     dialog_count: Cell<u32>,
     dialogs_blocked: Cell<bool>,
+    /// The last address was the one of a file: the page did not change.
+    is_file: Cell<bool>,
+    opened_by_page: bool,
 }
 
 impl Delegate {
@@ -261,6 +289,8 @@ impl Delegate {
             dialog: RefCell::default(),
             dialog_count: Cell::default(),
             dialogs_blocked: Cell::default(),
+            is_file: Cell::default(),
+            opened_by_page: false,
         }
     }
 }
@@ -293,6 +323,31 @@ impl Delegate {
                 });
             }
         });
+    }
+
+    fn show_file_picker(&self, picker: FilePicker) {
+        // Dropping the picker answers that nothing was chosen.
+        if self.shared.file_picker.borrow().is_some() || !self.shared.use_action() {
+            return;
+        }
+        if picker.select_directory() {
+            let message = "Sending a whole folder is not possible yet".to_owned();
+            let mut requests = self.shared.requests.borrow_mut();
+            return requests.push_back(EngineRequest::Report(message));
+        }
+        let is_extension =
+            |text: &str| text.len() <= 16 && text.chars().all(|c| c.is_ascii_alphanumeric());
+        let request = Rc::new(FileRequest {
+            extensions: picker
+                .filter_patterns()
+                .iter()
+                .map(|pattern| pattern.0.to_ascii_lowercase())
+                .filter(|extension| !extension.is_empty() && is_extension(extension))
+                .take(100)
+                .collect(),
+            multiple: picker.allow_select_multiple(),
+        });
+        self.shared.file_picker.replace(Some((picker, request)));
     }
 
     /// To be called when a page is loaded: each one starts with a clean record.
@@ -329,6 +384,7 @@ impl Delegate {
 
 impl WebViewDelegate for Delegate {
     fn notify_load_status_changed(&self, _webview: WebView, status: LoadStatus) {
+        self.is_file.set(false);
         // Servo does not report the start of a reload, only what follows.
         if matches!(status, LoadStatus::Started | LoadStatus::HeadParsed) {
             self.allow_dialogs();
@@ -338,14 +394,17 @@ impl WebViewDelegate for Delegate {
     /// Servo does not block popups: allow one tab for each action of the user, and only if the
     /// page asks soon enough. Dropping the request denies it.
     fn request_create_new(&self, parent: WebView, request: CreateNewWebViewRequest) {
-        let recent = |action: Instant| action.elapsed() < POPUP_DELAY;
-        if !self.shared.last_action.take().is_some_and(recent) {
+        if !self.shared.use_action() {
             return;
         }
-        let delegate = Rc::new(Delegate::new(self.shared.clone()));
+        let delegate = Rc::new(Delegate {
+            opened_by_page: true,
+            ..Delegate::new(self.shared.clone())
+        });
         let webview = request
             .builder(self.shared.rendering_context.clone())
             .hidpi_scale_factor(parent.hidpi_scale_factor())
+            .user_content_manager(self.shared.page_scripts.clone())
             .delegate(delegate.clone())
             .build();
         self.shared.opened.borrow_mut().push((webview, delegate));
@@ -395,6 +454,8 @@ impl WebViewDelegate for Delegate {
             self.show_dialog(&webview, dialog);
         } else if let EmbedderControl::ContextMenu(menu) = control {
             self.show_menu(webview, menu);
+        } else if let EmbedderControl::FilePicker(picker) = control {
+            self.show_file_picker(picker);
         } else if let EmbedderControl::SelectElement(element) = control {
             let menu = Rc::new(to_select_menu(&element));
             self.select.replace(Some(OpenSelect {
@@ -406,6 +467,11 @@ impl WebViewDelegate for Delegate {
     }
 
     fn hide_embedder_control(&self, _webview: WebView, id: EmbedderControlId) {
+        let picker = &self.shared.file_picker;
+        let is_picker = matches!(&*picker.borrow(), Some((picker, _)) if picker.id() == id);
+        if is_picker {
+            picker.take();
+        }
         let is_menu = matches!(&*self.menu.borrow(), Some(open) if open.menu.id() == id);
         if is_menu {
             self.menu.take();
@@ -419,7 +485,13 @@ impl WebViewDelegate for Delegate {
 
     /// Servo allows every navigation by default. Links and scripts are untrusted, so they get
     /// the same restrictions as the address bar. This also covers iframes.
-    fn request_navigation(&self, _webview: WebView, request: NavigationRequest) {
+    fn request_navigation(&self, webview: WebView, request: NavigationRequest) {
+        if let Some(listed) = PageFile::from_address(&request.url) {
+            request.deny();
+            let mut files = self.shared.page_files.borrow_mut();
+            files.extend(listed.into_iter().map(|file| (webview.clone(), file)));
+            return;
+        }
         if is_navigation_allowed(request.url.as_str()) {
             request.allow();
         } else {
@@ -821,6 +893,9 @@ pub struct ServoEngine {
     active: usize,
     next_id: u64,
     fetches: Vec<(Fetch, FetchPurpose)>,
+    incoming: Arc<Incoming>,
+    asked_files: Vec<Asked>,
+    page_reads: Vec<PageRead>,
     frame: Option<Frame>,
     /// Where the left button was last pressed, until that press has been replayed.
     last_press: Option<Point>,
@@ -856,6 +931,7 @@ impl ServoEngine {
             let context = self.shared.rendering_context.clone();
             let webview = WebViewBuilder::new(&self.servo, context)
                 .hidpi_scale_factor(tab.webview.hidpi_scale_factor())
+                .user_content_manager(self.shared.page_scripts.clone())
                 .delegate(delegate.clone())
                 .build();
             self.prepare(&webview);
@@ -886,6 +962,106 @@ impl ServoEngine {
         self.fetches.push((fetch, purpose));
     }
 
+    /// Saves the file at `url`, whatever it is.
+    fn save(&mut self, url: Url, name: Option<String>, title: Option<String>) {
+        let context = self.shared.rendering_context.clone();
+        let asked = Asked::new(&self.servo, context, &self.incoming, url, name, title);
+        self.asked_files.push(asked);
+    }
+
+    /// Pages can start downloads by themselves, but not fill the disk with them.
+    fn may_download(&self, webview: &WebView) -> bool {
+        let left = self.shared.downloads_left.get();
+        self.shared.downloads_left.set(left.saturating_sub(1));
+        if left == 0 {
+            let site = dialog_site(webview);
+            let message = format!("{site} was not allowed to save more files");
+            self.request(EngineRequest::Report(message));
+        }
+        left > 0
+    }
+
+    fn update_downloads(&mut self) {
+        for download in self.incoming.take() {
+            let is_asked = |asked: &Asked| asked.is_for(&download);
+            if let Some(index) = self.asked_files.iter().position(is_asked) {
+                let asked = self.asked_files.swap_remove(index);
+                self.request(servo_downloads::to_request(download, Some(&asked)));
+                continue;
+            }
+            let is_from = |tab: &ServoTab| download.webview == Some(tab.webview.id());
+            let Some(index) = self.tabs.iter().position(is_from) else {
+                continue;
+            };
+            let tab = &self.tabs[index];
+            tab.delegate.is_file.set(true);
+            let is_allowed = self.may_download(&tab.webview);
+            // The tab was only there for the file.
+            let is_blank = tab.webview.url().is_none_or(|url| url.scheme() == "about");
+            if tab.delegate.opened_by_page && is_blank && self.tabs.len() > 1 {
+                self.remove_tab(index);
+            }
+            if is_allowed {
+                self.request(servo_downloads::to_request(download, None));
+            }
+        }
+        for mut asked in std::mem::take(&mut self.asked_files) {
+            if asked.poll() {
+                self.asked_files.push(asked);
+            } else {
+                let reason = "the server cannot be reached";
+                self.request(servo_downloads::could_not_save(asked.url(), reason));
+            }
+        }
+        self.update_page_files();
+    }
+
+    /// Saves the files made by the pages.
+    fn update_page_files(&mut self) {
+        for (webview, file) in self.shared.page_files.take() {
+            if !self.may_download(&webview) {
+                continue;
+            }
+            match file.url.scheme() {
+                "blob" => self.page_reads.push(PageRead::new(webview, file)),
+                "data" => self.request(match downloads::decode_data_url(file.url.as_str()) {
+                    Some((kind, content)) => EngineRequest::Save {
+                        name: file
+                            .name
+                            .unwrap_or_else(|| downloads::name_from_type("download", &kind)),
+                        size: Some(content.len() as u64),
+                        content: Content(Box::new(io::Cursor::new(content))),
+                    },
+                    None => servo_downloads::could_not_save(&file.url, "invalid content"),
+                }),
+                // A page has no say on the name of the files of the other sites.
+                _ if is_web_url(&file.url) => {
+                    let is_same_site = webview
+                        .url()
+                        .is_some_and(|url| url.origin() == file.url.origin());
+                    self.save(file.url, file.name.filter(|_| is_same_site), None);
+                }
+                _ => {}
+            }
+        }
+        for mut read in std::mem::take(&mut self.page_reads) {
+            match read.poll() {
+                Progress::Waiting => self.page_reads.push(read),
+                Progress::Started(request, is_over) => {
+                    self.request(request);
+                    if !is_over {
+                        self.page_reads.push(read);
+                    }
+                }
+                Progress::Over => {}
+                Progress::Failed => {
+                    let reason = "the page did not give its content";
+                    self.request(servo_downloads::could_not_save(read.url(), reason));
+                }
+            }
+        }
+    }
+
     fn update_fetches(&mut self) {
         for (mut fetch, purpose) in std::mem::take(&mut self.fetches) {
             match fetch.poll() {
@@ -893,7 +1069,6 @@ impl ServoEngine {
                 Some(Some(file)) => self.use_file(fetch.url(), file, purpose),
                 Some(None) => {
                     let action = match purpose {
-                        FetchPurpose::Save { .. } => "save",
                         FetchPurpose::CopyImage => "copy",
                         FetchPurpose::ViewSource => "read",
                     };
@@ -906,17 +1081,6 @@ impl ServoEngine {
 
     fn use_file(&mut self, url: &Url, file: Fetched, purpose: FetchPurpose) {
         match purpose {
-            FetchPurpose::Save { title } => {
-                let is_page = file.content_type.starts_with("text/html");
-                let name = match title.filter(|title| is_page && !title.trim().is_empty()) {
-                    Some(title) => format!("{title}.html"),
-                    None => downloads::name_from_url(url, &file.content_type),
-                };
-                self.request(EngineRequest::Save {
-                    name,
-                    content: file.content,
-                });
-            }
             FetchPurpose::CopyImage => self.request(EngineRequest::CopyImage(Frame {
                 width: file.width,
                 height: file.height,
@@ -964,8 +1128,7 @@ impl ServoEngine {
             let url = web(url)?.to_string();
             Some(EngineRequest::OpenWindow { url, private })
         };
-        let save = |title| (FetchKind::File, FetchPurpose::Save { title });
-        let (url, (kind, purpose)) = match action {
+        let (url, kind, purpose) = match action {
             ContextAction::OpenLinkInWindow | ContextAction::OpenLinkInPrivateWindow => {
                 let private = action == ContextAction::OpenLinkInPrivateWindow;
                 if let Some(request) = open_window(link, private) {
@@ -980,11 +1143,19 @@ impl ServoEngine {
                 }
                 return;
             }
-            ContextAction::SaveLink => (web(link), save(None)),
-            ContextAction::SaveImage => (web(image), save(None)),
-            ContextAction::SavePage => (page, save(self.active().webview.page_title())),
-            ContextAction::CopyImage => (web(image), (FetchKind::Pixels, FetchPurpose::CopyImage)),
-            ContextAction::ViewSource => (page, (FetchKind::File, FetchPurpose::ViewSource)),
+            ContextAction::SaveLink | ContextAction::SaveImage | ContextAction::SavePage => {
+                let (url, title) = match action {
+                    ContextAction::SaveLink => (web(link), None),
+                    ContextAction::SaveImage => (web(image), None),
+                    _ => (page, self.active().webview.page_title()),
+                };
+                if let Some(url) = url {
+                    self.save(url, None, title);
+                }
+                return;
+            }
+            ContextAction::CopyImage => (web(image), FetchKind::Pixels, FetchPurpose::CopyImage),
+            ContextAction::ViewSource => (page, FetchKind::File, FetchPurpose::ViewSource),
             _ => return,
         };
         if let Some(url) = url {
@@ -1004,7 +1175,8 @@ impl ServoEngine {
             let request = match content {
                 Some(content) => EngineRequest::Save {
                     name: format!("Screenshot {site}.png"),
-                    content,
+                    size: Some(content.len() as u64),
+                    content: Content(Box::new(io::Cursor::new(content))),
                 },
                 None => EngineRequest::Report("Could not take a screenshot".to_owned()),
             };
@@ -1282,6 +1454,15 @@ impl ServoEngine {
             .preferences(preferences)
             .event_loop_waker(Box::new(EventLoopWaker(wake.clone())))
             .build();
+        let page_scripts = Rc::new(UserContentManager::new(&servo));
+        page_scripts.add_script(Rc::new(UserScript::new(
+            servo_downloads::page_script(),
+            None,
+        )));
+        let incoming = Incoming::new({
+            let wake = wake.clone();
+            move || wake.wake()
+        });
         let shared = Rc::new(Shared {
             rendering_context: rendering_context.clone(),
             opened: RefCell::default(),
@@ -1290,10 +1471,15 @@ impl ServoEngine {
             requests: RefCell::default(),
             bad_certificates: RefCell::default(),
             contacted: RefCell::default(),
+            downloads_left: Cell::new(MAX_DOWNLOADS),
+            page_files: RefCell::default(),
+            file_picker: RefCell::default(),
+            page_scripts: page_scripts.clone(),
         });
         let delegate = Rc::new(Delegate::new(shared.clone()));
         let webview = WebViewBuilder::new(&servo, rendering_context.clone())
             .delegate(delegate.clone())
+            .user_content_manager(page_scripts)
             .build();
 
         // A load requested before the initial blank page is ready is lost, so wait for it.
@@ -1328,6 +1514,9 @@ impl ServoEngine {
             active: 0,
             next_id: 0,
             fetches: Vec::new(),
+            incoming,
+            asked_files: Vec::new(),
+            page_reads: Vec::new(),
             frame: None,
             last_press: None,
             left_button_down: false,
@@ -1370,6 +1559,7 @@ impl WebEngine for ServoEngine {
         let delegate = Rc::new(Delegate::new(self.shared.clone()));
         let webview = WebViewBuilder::new(&self.servo, self.shared.rendering_context.clone())
             .hidpi_scale_factor(self.active().webview.hidpi_scale_factor())
+            .user_content_manager(self.shared.page_scripts.clone())
             .delegate(delegate.clone())
             .build();
         self.insert_tab(webview, delegate, false);
@@ -1393,6 +1583,7 @@ impl WebEngine for ServoEngine {
         let url = validate_url(url)?;
         self.leave_dialog();
         self.active().delegate.source.take();
+        self.shared.note_action();
         let tab = &mut self.tabs[self.active];
         tab.crashed = None;
         tab.load(url);
@@ -1510,7 +1701,7 @@ impl WebEngine for ServoEngine {
             event,
             InputEvent::MouseButton { pressed: true, .. } | InputEvent::Key { pressed: true, .. }
         ) {
-            self.shared.last_action.set(Some(Instant::now()));
+            self.shared.note_action();
         }
         if let InputEvent::MouseButton {
             button: MouseButton::Left,
@@ -1553,6 +1744,7 @@ impl WebEngine for ServoEngine {
         self.servo.spin_event_loop();
         self.update_tabs();
         self.update_fetches();
+        self.update_downloads();
         self.update_menu();
         self.update_dialog();
         self.reopen_select();
@@ -1609,7 +1801,7 @@ impl WebEngine for ServoEngine {
         };
         if let Some(action) = to_servo_action(action) {
             // Some actions open a tab, which takes a recent action of the user.
-            self.shared.last_action.set(Some(Instant::now()));
+            self.shared.note_action();
             open.menu.select(action);
             return;
         }
@@ -1650,6 +1842,24 @@ impl WebEngine for ServoEngine {
                 confirm.dismiss();
             }
             (Some((SimpleDialog::Prompt(prompt), _)), DialogAnswer::Cancelled) => prompt.dismiss(),
+        }
+    }
+
+    fn file_request(&self) -> Option<Rc<FileRequest>> {
+        let picker = self.shared.file_picker.borrow();
+        picker.as_ref().map(|(_, request)| request.clone())
+    }
+
+    fn answer_file_request(&mut self, files: Option<Vec<PathBuf>>) {
+        let Some((mut picker, _)) = self.shared.file_picker.take() else {
+            return;
+        };
+        match files {
+            Some(files) => {
+                picker.select(&files);
+                picker.submit();
+            }
+            None => picker.dismiss(),
         }
     }
 

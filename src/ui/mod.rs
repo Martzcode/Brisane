@@ -7,12 +7,14 @@
 mod egui_adapter;
 mod egui_context_menu;
 mod egui_dialog;
+mod egui_downloads;
 mod egui_input;
 mod egui_library;
 mod egui_pages;
 mod egui_select;
 mod egui_settings;
 mod egui_tabs;
+mod file_dialog;
 
 pub use egui_adapter::EguiUi;
 

@@ -1,5 +1,6 @@
 //! Command line, also used to open other windows.
 
+use std::path::Path;
 use std::process::Command;
 use std::{env, io};
 
@@ -42,6 +43,27 @@ pub fn open_window(options: &Options) -> io::Result<()> {
         command.arg("--single-process");
     }
     command.args(&options.url).spawn().map(drop)
+}
+
+/// Shows a file in the file manager, without opening it.
+pub fn show_file(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // It has its own rules for quotes, which a file name cannot contain.
+        let argument = format!("/select,\"{}\"", path.display());
+        Command::new("explorer").raw_arg(argument).spawn().map(drop)
+    }
+    #[cfg(not(windows))]
+    {
+        let program = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let directory = path.parent().unwrap_or(path);
+        Command::new(program).arg(directory).spawn().map(drop)
+    }
 }
 
 #[cfg(test)]

@@ -8,6 +8,8 @@ repository = "https://github.com/Martzcode/Brisane"
 
 [dependencies]
 servo = "0.9"
+# Already part of Servo. Only used to receive the files that pages download.
+servo-net = "0.9"
 url = "2.5"
 dpi = "0.1"
 rustls = "0.23"
@@ -25,6 +27,10 @@ eframe = { version = "0.38", default-features = false, features = ["clipboard"] 
 # Their programs are also the ones of the isolated pages: they need their own `main`.
 [[test]]
 name = "cookies"
+harness = false
+
+[[test]]
+name = "files"
 harness = false
 
 [[test]]
@@ -59,3 +65,5 @@ assets = [
 # Lets pages run in a sandbox on Windows: see vendor/ipc-channel/README.md.
 [patch.crates-io]
 ipc-channel = { path = "vendor/ipc-channel" }
+# Hands downloaded files over to Brisane: see vendor/servo-net/README.md.
+servo-net = { path = "vendor/servo-net" }
