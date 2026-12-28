@@ -89,6 +89,14 @@ const PAGE_SCRIPT: &str = r#"(() => {
         const attributes = { value, writable: true, configurable: true };
         Object.defineProperty(HTMLAnchorElement.prototype, method, attributes);
     }
+    // Servo keeps displaying the previous files until an attribute changes.
+    addEventListener("input", event => {
+        const field = event.composedPath()[0];
+        if (field instanceof HTMLInputElement && field.type === "file") {
+            field.toggleAttribute("data-refresh");
+            field.toggleAttribute("data-refresh");
+        }
+    }, true);
     const files = {
         reply: null,
         read(url, start, end) {
