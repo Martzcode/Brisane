@@ -17,11 +17,14 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: false
       - name: Build the test
-        run: cargo test --release --locked --test sandbox --no-run
-      - run: Copy-Item (Get-Item target\release\deps\sandbox-*.exe | Select-Object -First 1) sandbox.exe
+        shell: pwsh
+        run: |
+          $lines = cargo test --release --locked --test sandbox --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $program = $lines | Where-Object { $_ -like '{*' } | ConvertFrom-Json | Where-Object { $_.executable -and $_.target.name -eq 'sandbox' } | ForEach-Object executable
+          "program: $program"
+          Copy-Item $program sandbox.exe
       - uses: actions/upload-artifact@v4
         with:
           name: sandbox
