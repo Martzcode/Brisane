@@ -31,7 +31,7 @@ use super::{
     PageState, Point, Security, SelectItem, SelectMenu, SelectOption, Tab, TabId, Waker, WebEngine,
     validate_url,
 };
-use crate::{downloads, lifeline, secret};
+use crate::{downloads, lifeline, sandbox, secret};
 
 const INITIAL_SIZE: PhysicalSize<u32> = PhysicalSize::new(1280, 800);
 /// Files are stored uncompressed: a single site can take tens of megabytes.
@@ -316,12 +316,8 @@ impl Delegate {
                 },
             ),
         };
-        let site = webview
-            .url()
-            .and_then(|url| url.host_str().map(str::to_owned))
-            .unwrap_or_else(|| "This page".to_owned());
         let description = Rc::new(Dialog {
-            site,
+            site: dialog_site(webview),
             message: message.to_owned(),
             kind,
             repeated: self.dialog_count.get() > 0,
@@ -476,11 +472,36 @@ fn check_health(tab: &ServoTab) {
 /// called first thing, before starting any thread: does not return in such a process.
 pub fn run_content_process_if_asked() {
     let mut arguments = std::env::args().skip(1);
-    if arguments.next().as_deref() == Some("--content-process") {
-        lifeline::follow();
-        let token = arguments.next().unwrap_or_default();
-        servo::run_content_process(token);
-        std::process::exit(0);
+    match arguments.next().as_deref() {
+        Some("--content-process") => {
+            lifeline::follow();
+            let token = arguments.next().unwrap_or_default();
+            #[cfg(windows)]
+            match sandbox::run(&token) {
+                Ok(code) => std::process::exit(code as i32),
+                Err(error) => {
+                    // Without its protection, the page does not run at all.
+                    eprintln!("brisane: cannot run a page in its sandbox: {error}");
+                    std::process::exit(1);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                servo::run_content_process(token);
+                std::process::exit(0);
+            }
+        }
+        Some(sandbox::ARGUMENT) => {
+            let connection = arguments.next().unwrap_or_default();
+            if connection != sandbox::CHECK {
+                servo::run_content_process(connection);
+            }
+            std::process::exit(0);
+        }
+        _ => {}
+    }
+    if let Err(error) = sandbox::prepare() {
+        eprintln!("brisane: cannot prepare the sandbox of the pages: {error}");
     }
     if let Err(error) = lifeline::hold() {
         eprintln!("brisane: pages may keep running after the program ends: {error}");
@@ -756,6 +777,14 @@ fn to_servo_event(event: InputEvent) -> servo::InputEvent {
     }
 }
 
+/// Name of the site to display with its dialogs.
+fn dialog_site(webview: &WebView) -> String {
+    webview
+        .url()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "This page".to_owned())
+}
+
 /// Secure address, as it gets every cookie.
 fn cookie_url(host: &str, path: &str) -> Option<Url> {
     let mut url = Url::parse(&format!("https://{host}/")).ok()?;
@@ -992,6 +1021,19 @@ impl ServoEngine {
         self.tabs.iter().position(|tab| tab.id == id)
     }
 
+    /// A page can open a dialog before Servo tells that its address changed: the dialog must not
+    /// keep the name of the previous site.
+    fn update_dialog(&self) {
+        let tab = self.active();
+        if let Some((_, description)) = &mut *tab.delegate.dialog.borrow_mut() {
+            let site = dialog_site(&tab.webview);
+            if description.site != site {
+                let dialog = Dialog::clone(description);
+                *description = Rc::new(Dialog { site, ..dialog });
+            }
+        }
+    }
+
     /// Gives a new page the preferences of the user.
     fn prepare(&self, webview: &WebView) {
         webview.set_page_zoom(self.default_zoom);
@@ -1099,6 +1141,11 @@ impl ServoEngine {
     }
 
     pub fn with_options(options: &ServoOptions) -> Result<Self, EngineError> {
+        if options.isolated {
+            sandbox::check().map_err(|error| {
+                EngineError::Backend(format!("pages cannot run in their sandbox: {error}"))
+            })?;
+        }
         let cache = options.cache.as_deref().and_then(|directory| {
             HttpCacheFiles::open(directory).unwrap_or_else(|error| {
                 eprintln!("brisane: cannot use the disk cache: {error}");
@@ -1507,6 +1554,7 @@ impl WebEngine for ServoEngine {
         self.update_tabs();
         self.update_fetches();
         self.update_menu();
+        self.update_dialog();
         self.reopen_select();
     }
 

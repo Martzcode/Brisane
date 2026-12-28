@@ -26,6 +26,7 @@ Powered by the [Servo](https://servo.org/) engine and [egui](https://github.com/
 ## Features
 
 - One process for each site: a page that crashes does not take the others down
+- Sandboxed pages on Windows: no access to your files, the network, other programs or the other sites
 - Clear warnings for unencrypted pages and invalid certificates
 - Tabs, with the usual shortcuts and protection against unwanted popups
 - Page rendering with Servo, a modern engine written in Rust
@@ -62,7 +63,8 @@ brisane [--private] [URL]
 
 ## Roadmap
 
-- [ ] Sandboxing of web content
+- [x] Sandboxing of web content on Windows
+- [ ] Sandboxing of web content on Linux and macOS
 
 Ideas and bug reports are welcome in the [issues](https://github.com/Martzcode/Brisane/issues).
 

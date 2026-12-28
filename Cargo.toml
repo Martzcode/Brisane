@@ -36,6 +36,10 @@ name = "menu_actions"
 harness = false
 
 [[test]]
+name = "sandbox"
+harness = false
+
+[[test]]
 name = "servo_engine"
 harness = false
 
@@ -51,3 +55,7 @@ extended-description = "Brisane is a lightweight and secure web browser."
 assets = [
   { source = "target/release/brisane", dest = "/usr/bin/brisane", mode = "755" },
 ]
+
+# Lets pages run in a sandbox on Windows: see vendor/ipc-channel/README.md.
+[patch.crates-io]
+ipc-channel = { path = "vendor/ipc-channel" }

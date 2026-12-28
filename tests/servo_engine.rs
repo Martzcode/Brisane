@@ -228,10 +228,11 @@ fn check_dialogs(engine: &mut ServoEngine, root: &str) {
     ];
     for (index, (message, answer, block_next)) in steps.into_iter().enumerate() {
         wait_until(engine, message, |e| {
-            e.dialog().is_some_and(|dialog| dialog.message == message)
+            // The name of the site may come right after.
+            e.dialog()
+                .is_some_and(|dialog| dialog.message == message && dialog.site == "127.0.0.1")
         });
         let dialog = engine.dialog().expect("dialog");
-        assert_eq!(dialog.site, "127.0.0.1");
         assert_eq!(dialog.repeated, index > 0);
         if message == "four" {
             let default = "default".to_owned();
