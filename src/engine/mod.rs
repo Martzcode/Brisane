@@ -8,20 +8,24 @@ mod context_menu;
 mod cookies;
 mod cursor;
 mod dialog;
+mod files;
 mod http_cache;
 mod input;
 mod select;
 mod servo_adapter;
+mod servo_downloads;
 mod servo_fetch;
 
 pub use context_menu::{ContextAction, ContextMenu, ContextMenuItem, ContextTarget};
 pub use cursor::Cursor;
 pub use dialog::{Dialog, DialogAnswer, DialogKind};
+pub use files::{Content, FileRequest};
 pub use input::{InputEvent, Key, Modifiers, MouseButton, Point};
 pub use select::{SelectItem, SelectMenu, SelectOption};
 pub use servo_adapter::{ServoEngine, ServoOptions, run_content_process_if_asked};
 
 use std::fmt;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -65,7 +69,7 @@ pub struct Tab {
 }
 
 /// Something the engine cannot do by itself.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum EngineRequest {
     OpenWindow {
         url: String,
@@ -74,7 +78,9 @@ pub enum EngineRequest {
     /// Save a file. The name is only a suggestion, and comes from the web.
     Save {
         name: String,
-        content: Vec<u8>,
+        /// When it is known in advance.
+        size: Option<u64>,
+        content: Content,
     },
     CopyImage(Frame),
     /// Open a tab with the results of a search.
@@ -191,6 +197,11 @@ pub trait WebEngine {
     /// Closes the message box. With `block_next`, the page cannot open any other until the next
     /// one is loaded.
     fn answer_dialog(&mut self, answer: DialogAnswer, block_next: bool);
+    /// Files the page asks for, if any. The same `Rc` is returned for as long as it waits for them.
+    fn file_request(&self) -> Option<Rc<FileRequest>>;
+    /// Gives these files to the page, or none if the user changed their mind. The page can only
+    /// read the files it is given.
+    fn answer_file_request(&mut self, files: Option<Vec<PathBuf>>);
     /// Asks the engine to render the current page. The result is delivered by a later
     /// [`WebEngine::poll`] and retrieved with [`WebEngine::take_frame`].
     fn request_frame(&mut self);

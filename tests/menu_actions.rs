@@ -1,7 +1,7 @@
 //! Runs the actions of the context menu that Servo does not provide, against a page served from
 //! localhost. In its own file because Servo can only be started once per process.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::rc::Rc;
 use std::thread;
@@ -96,6 +96,26 @@ fn request(engine: &mut ServoEngine) -> EngineRequest {
     wait(engine, "request", |engine| engine.take_request())
 }
 
+/// Name and content of a file, once it is complete.
+fn saved(request: EngineRequest) -> (String, Vec<u8>) {
+    let EngineRequest::Save {
+        name, mut content, ..
+    } = request
+    else {
+        panic!("a file should be saved, not {request:?}");
+    };
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 65536];
+    loop {
+        match content.0.read(&mut buffer) {
+            Ok(0) => return (name, bytes),
+            Ok(read) => bytes.extend_from_slice(&buffer[..read]),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) => panic!("incomplete file: {error}"),
+        }
+    }
+}
+
 fn main() {
     run_content_process_if_asked();
 
@@ -119,16 +139,10 @@ fn main() {
         engine.close_context_menu(Some(action));
         request(&mut engine)
     };
-    let file = EngineRequest::Save {
-        name: "data one.bin".to_owned(),
-        content: binary(),
-    };
-    assert_eq!(choose(20.0, 70.0, ContextAction::SaveLink), file);
-    let image = EngineRequest::Save {
-        name: "photo.png".to_owned(),
-        content: IMAGE.to_vec(),
-    };
-    assert_eq!(choose(20.0, 20.0, ContextAction::SaveImage), image);
+    let file = saved(choose(20.0, 70.0, ContextAction::SaveLink));
+    assert_eq!(file, ("data one.bin".to_owned(), binary()));
+    let image = saved(choose(20.0, 20.0, ContextAction::SaveImage));
+    assert_eq!(image, ("photo.png".to_owned(), IMAGE.to_vec()));
     let EngineRequest::CopyImage(pixels) = choose(20.0, 20.0, ContextAction::CopyImage) else {
         panic!("the image should be copied");
     };
@@ -143,21 +157,20 @@ fn main() {
         (ContextAction::OpenLinkInPrivateWindow, true),
     ] {
         let url = format!("{url}files/data%20one.bin");
-        let expected = EngineRequest::OpenWindow { url, private };
-        assert_eq!(choose(20.0, 70.0, action), expected);
+        let request = choose(20.0, 70.0, action);
+        assert!(
+            matches!(&request, EngineRequest::OpenWindow { url: opened, private: is_private }
+                if *opened == url && *is_private == private),
+            "{request:?}"
+        );
     }
 
     // The whole page.
     engine.run_page_action(ContextAction::SavePage);
-    let page = EngineRequest::Save {
-        name: "ran /.html".to_owned(),
-        content: PAGE.as_bytes().to_vec(),
-    };
-    assert_eq!(request(&mut engine), page);
+    let page = saved(request(&mut engine));
+    assert_eq!(page, ("ran /.html".to_owned(), PAGE.as_bytes().to_vec()));
     engine.run_page_action(ContextAction::Screenshot);
-    let EngineRequest::Save { name, content } = request(&mut engine) else {
-        panic!("the screenshot should be saved");
-    };
+    let (name, content) = saved(request(&mut engine));
     assert_eq!(name, "Screenshot 127.0.0.1.png");
     assert!(content.starts_with(b"\x89PNG"));
 

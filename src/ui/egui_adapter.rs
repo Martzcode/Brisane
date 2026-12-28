@@ -3,26 +3,33 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 
 use super::egui_context_menu::{MenuOutcome, MenuPopup};
 use super::egui_dialog::DialogBox;
+use super::egui_downloads::{self, DownloadAction};
 use super::egui_input::{InputTranslator, to_cursor_icon};
 use super::egui_library::{HistoryState, LibraryAction, LibraryPanel, Section};
 use super::egui_pages::{self, Suggestions};
 use super::egui_select::{SelectOutcome, SelectPopup};
 use super::egui_settings;
 use super::egui_tabs::{self, TabAction};
+use super::file_dialog;
 use super::{BrowserUi, UiError};
-use crate::engine::{ContextAction, EngineRequest, PageState, Security, Tab, TabId, WebEngine};
+use crate::downloads::Downloads;
+use crate::engine::{
+    ContextAction, EngineRequest, FileRequest, PageState, Security, Tab, TabId, WebEngine,
+};
 use crate::library::Library;
 use crate::search::SearchEngine;
 use crate::settings::{Settings, SettingsStore, Theme, next_zoom};
-use crate::{address, downloads, launch, storage};
+use crate::{address, launch, storage};
 
 /// The engine asks for a repaint when it needs one. This is only a safety net.
 const IDLE_INTERVAL: Duration = Duration::from_millis(250);
@@ -132,7 +139,15 @@ struct BrowserApp {
     address_rect: egui::Rect,
     /// Where the suggestions were drawn in the last frame, over the page.
     suggestions_rect: egui::Rect,
+    /// Default directory of the saved files.
     downloads: Option<PathBuf>,
+    saving: Downloads,
+    /// Where they were listed in the last frame, over the page.
+    saving_rect: egui::Rect,
+    show_file: fn(&Path) -> io::Result<()>,
+    /// Window opened for a page that wants files.
+    file_choice: Option<(Rc<FileRequest>, Receiver<file_dialog::Answer>)>,
+    choose_files: file_dialog::Opener,
     open_window: fn(&launch::Options) -> io::Result<()>,
     /// Message about something that was just done, and when it appeared.
     notice: Option<(String, Instant)>,
@@ -161,6 +176,11 @@ impl BrowserApp {
             address_rect: egui::Rect::NOTHING,
             suggestions_rect: egui::Rect::NOTHING,
             downloads: storage::downloads_dir(),
+            saving: Downloads::default(),
+            saving_rect: egui::Rect::NOTHING,
+            show_file: launch::show_file,
+            file_choice: None,
+            choose_files: file_dialog::open,
             open_window: launch::open_window,
             notice: None,
             engine,
@@ -571,15 +591,14 @@ impl BrowserApp {
         while let Some(request) = self.engine.take_request() {
             match request {
                 EngineRequest::OpenWindow { url, private } => self.launch(private, Some(url)),
-                EngineRequest::Save { name, content } => {
-                    let result = match self.save_directory() {
-                        Some(directory) => downloads::save(&directory, &name, &content),
-                        None => Err(io::ErrorKind::NotFound.into()),
-                    };
-                    self.notify(match result {
-                        Ok(path) => format!("Saved to {}", path.display()),
-                        Err(error) => format!("Could not save the file: {error}"),
-                    });
+                EngineRequest::Save {
+                    name,
+                    size,
+                    content,
+                } => {
+                    let (directory, ctx) = (self.save_directory(), ctx.clone());
+                    let wake = move || ctx.request_repaint();
+                    self.saving.start(directory, &name, size, content.0, wake);
                 }
                 EngineRequest::CopyImage(image) => {
                     ctx.copy_image(egui::ColorImage::from_rgba_unmultiplied(
@@ -597,6 +616,47 @@ impl BrowserApp {
                 }
                 EngineRequest::Report(message) => self.notify(message),
             }
+        }
+    }
+
+    fn show_downloads(&mut self, ctx: &egui::Context, page: egui::Rect) {
+        let (rect, action) = egui_downloads::show(ctx, page, &mut self.saving);
+        self.saving_rect = rect;
+        match action {
+            None => {}
+            Some(DownloadAction::Remove(index)) => self.saving.remove(index),
+            Some(DownloadAction::Show(path)) => {
+                if let Err(error) = (self.show_file)(&path) {
+                    self.notify(format!("Could not show the file: {error}"));
+                }
+            }
+        }
+    }
+
+    /// Lets the user choose the files a page asks for.
+    fn handle_file_request(&mut self, ctx: &egui::Context) {
+        let request = self.engine.file_request();
+        if let Some((asked, answer)) = &self.file_choice {
+            let answer = match answer.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Ok(None),
+                Ok(answer) => answer,
+            };
+            // The page may be gone, and must not get what was chosen for another one.
+            let is_current = request.as_ref().is_some_and(|it| Rc::ptr_eq(it, asked));
+            self.file_choice = None;
+            if !is_current {
+                return;
+            }
+            let files = answer.unwrap_or_else(|error| {
+                self.notify(format!("Could not choose a file: {error}"));
+                None
+            });
+            self.engine.answer_file_request(files);
+        } else if let Some(request) = request {
+            let ctx = ctx.clone();
+            let answer = (self.choose_files)(&request, Box::new(move || ctx.request_repaint()));
+            self.file_choice = Some((request, answer));
         }
     }
 
@@ -753,6 +813,7 @@ impl BrowserApp {
             self.engine.poll();
         }
         self.handle_requests(ui.ctx());
+        self.handle_file_request(ui.ctx());
         self.save_regularly();
         self.apply_settings(ui.ctx());
         self.navigation_shortcuts(ui.ctx());
@@ -822,6 +883,7 @@ impl BrowserApp {
             suggestions.show(ui.ctx(), self.address_rect);
             self.suggestions_rect = suggestions.rect();
         }
+        self.show_downloads(ui.ctx(), rect);
         self.show_notice(ui.ctx(), rect);
     }
 
@@ -911,12 +973,13 @@ impl BrowserApp {
         let list_open = self.select_popup.is_some() || self.menu_popup.is_some() || panel_open;
         // The panels have text fields: the page must not take the focus from them.
         let dialog_open = self.dialog.is_some() || panel_open;
-        // The page is still there behind the suggestions, and must not notice them.
-        let covered = self.suggestions_rect;
+        // The page is still there behind these, and must not notice them.
+        let covered = [self.suggestions_rect, self.saving_rect];
+        let is_covered = |pos: egui::Pos2| covered.iter().any(|area| area.contains(pos));
         let pressed_on_page = ui.input(|i| {
             i.events.iter().any(|event| {
                 matches!(event, egui::Event::PointerButton { pos, pressed, .. }
-                    if rect.contains(*pos) && !covered.contains(*pos) && (*pressed || list_open))
+                    if rect.contains(*pos) && !is_covered(*pos) && (*pressed || list_open))
             })
         });
         if !dialog_open && (pressed_on_page || std::mem::take(&mut self.focus_page)) {
@@ -943,7 +1006,10 @@ impl BrowserApp {
             let mut events = i.events.clone();
             events.retain(|event| !is_zoom(event));
             let pointer = i.pointer.latest_pos();
-            events.retain(|event| is_release(event) || !is_over(event, covered, pointer));
+            events.retain(|event| {
+                let is_over = |area: &egui::Rect| is_over(event, *area, pointer);
+                is_release(event) || !covered.iter().any(is_over)
+            });
             if list_open || dialog_open {
                 events.retain(|event| {
                     let popup = self.menu_popup.as_ref();
@@ -1036,13 +1102,13 @@ impl eframe::App for BrowserApp {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::io::Read;
 
     use super::*;
     use crate::engine::{
-        ContextAction, ContextMenu, ContextMenuItem, Cursor, Dialog, DialogAnswer, DialogKind,
-        EngineError, Frame, InputEvent, Key, PageState, SelectItem, SelectMenu, SelectOption, Tab,
-        Waker,
+        Content, ContextAction, ContextMenu, ContextMenuItem, Cursor, Dialog, DialogAnswer,
+        DialogKind, EngineError, Frame, InputEvent, Key, PageState, SelectItem, SelectMenu,
+        SelectOption, Tab, Waker,
     };
 
     #[derive(Default)]
@@ -1073,6 +1139,8 @@ mod tests {
         actions: Vec<ContextAction>,
         requests: Vec<EngineRequest>,
         dialog: Option<Rc<Dialog>>,
+        file_request: Option<Rc<FileRequest>>,
+        files: Option<Option<Vec<PathBuf>>>,
         answer: Option<(DialogAnswer, bool)>,
         loading: bool,
     }
@@ -1223,6 +1291,14 @@ mod tests {
             log.dialog = None;
             log.answer = Some((answer, block_next));
         }
+        fn file_request(&self) -> Option<Rc<FileRequest>> {
+            self.0.borrow().file_request.clone()
+        }
+        fn answer_file_request(&mut self, files: Option<Vec<PathBuf>>) {
+            let mut log = self.0.borrow_mut();
+            log.file_request = None;
+            log.files = Some(files);
+        }
         fn request_frame(&mut self) {}
         fn take_frame(&mut self) -> Option<Frame> {
             None
@@ -1278,6 +1354,16 @@ mod tests {
                     _ => None,
                 })
                 .expect("text on screen")
+        }
+
+        /// Middle of this text, once it is on screen.
+        fn wait_for(&mut self, text: &str) -> egui::Pos2 {
+            let start = Instant::now();
+            while !self.text().contains(text) {
+                assert!(start.elapsed() < Duration::from_secs(10), "no `{text}`");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.position_of(text)
         }
 
         /// All the text currently on screen.
@@ -1702,16 +1788,53 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("brisane-ui-{}", std::process::id()));
         let mut harness = Harness::new();
         harness.app.downloads = Some(directory.clone());
-        let save = EngineRequest::Save {
+        let save = |content: Box<dyn Read + Send>| EngineRequest::Save {
             name: "page.html".to_owned(),
-            content: b"content".to_vec(),
+            size: Some(7),
+            content: Content(content),
         };
-        harness.log.borrow_mut().requests.push(save);
-        harness.frame(vec![]);
-        let saved = std::fs::read(directory.join("page.html")).expect("saved file");
-        assert_eq!(saved, b"content");
+        let request = save(Box::new(&b"content"[..]));
+        harness.log.borrow_mut().requests.push(request);
+        harness.wait_for("Saved to");
+        let path = directory.join("page.html");
+        assert_eq!(std::fs::read(&path).expect("saved file"), b"content");
+
+        // The page does not see the clicks on the list.
+        harness.app.show_file = |path| {
+            assert!(path.ends_with("page.html"));
+            Err(io::Error::other("no file manager"))
+        };
+        let position = harness.position_of("Show");
+        harness.log.borrow_mut().input.clear();
+        harness.click(position.x, position.y);
+        assert!(harness.text().contains("no file manager"));
+        let is_press =
+            |event: &InputEvent| matches!(event, InputEvent::MouseButton { pressed: true, .. });
+        assert!(!harness.log.borrow().input.iter().any(is_press));
+        let position = harness.position_of("Close");
+        harness.click(position.x, position.y);
+        assert!(!harness.text().contains("page.html"));
+
+        // Nothing is left of a cancelled download.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        harness
+            .log
+            .borrow_mut()
+            .requests
+            .push(save(Box::new(Waiting(receiver))));
+        let position = harness.wait_for("Cancel");
+        harness.click(position.x, position.y);
+        drop(sender);
+        harness.app.saving = Downloads::default();
+        assert!(!harness.text().contains("page.html"));
+        let start = Instant::now();
+        while std::fs::read_dir(&directory).expect("directory").count() > 1 {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "partial file left"
+            );
+        }
         std::fs::remove_dir_all(directory).expect("clean up");
-        assert!(harness.text().contains("Saved to"));
 
         harness.app.open_window = |options| {
             assert!(options.private);
@@ -1728,6 +1851,46 @@ mod tests {
             });
         harness.frame(vec![]);
         assert!(harness.text().contains("refused"));
+    }
+
+    /// Waits for the sender to be dropped.
+    struct Waiting(Receiver<()>);
+
+    impl Read for Waiting {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            let _ = self.0.recv();
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    #[test]
+    fn chosen_files_go_to_the_page_that_asked() {
+        let mut harness = Harness::new();
+        harness.app.choose_files = |request, _| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let files = request.multiple.then(|| vec![PathBuf::from("a")]);
+            sender.send(Ok(files)).expect("send");
+            receiver
+        };
+        for (multiple, expected) in [(true, Some(vec![PathBuf::from("a")])), (false, None)] {
+            let request = FileRequest {
+                multiple,
+                ..FileRequest::default()
+            };
+            harness.log.borrow_mut().file_request = Some(Rc::new(request));
+            harness.frame(vec![]);
+            harness.frame(vec![]);
+            assert_eq!(harness.log.borrow_mut().files.take(), Some(expected));
+        }
+
+        let request = || Some(Rc::new(FileRequest::default()));
+        harness.log.borrow_mut().file_request = request();
+        harness.frame(vec![]);
+        // Another page asks while the window is still open for the first one.
+        harness.log.borrow_mut().file_request = request();
+        harness.frame(vec![]);
+        assert!(harness.log.borrow().files.is_none());
+        assert!(harness.log.borrow().file_request.is_some());
     }
 
     #[test]
