@@ -75,3 +75,6 @@ servo-net = { path = "vendor/servo-net" }
 servo-layout = { path = "vendor/servo-layout" }
 # Avoids a crash of some graphics drivers: see vendor/webrender/README.md.
 webrender = { path = "vendor/webrender" }
+# Lets a new address replace a page that is still on its way: see
+# vendor/servo-constellation/README.md.
+servo-constellation = { path = "vendor/servo-constellation" }
