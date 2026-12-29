@@ -1,6 +1,6 @@
 [package]
 name = "brisane"
-version = "2026.12.22"
+version = "2026.12.23"
 edition = "2024"
 description = "A lightweight and secure web browser"
 license = "Apache-2.0"
