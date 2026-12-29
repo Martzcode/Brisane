@@ -4,6 +4,8 @@
 //! nor the other programs, and everything they need goes through the main process. Servo starts them
 //! with the rights of the main one, so they start themselves again in the container. What stays
 //! outside only waits, and never sees any content.
+//!
+//! On Linux, they give up their rights themselves: see `linux.rs`.
 
 /// Argument of the processes that are already in the container.
 pub const ARGUMENT: &str = "--sandboxed-content-process";
@@ -11,19 +13,36 @@ pub const ARGUMENT: &str = "--sandboxed-content-process";
 #[cfg(windows)]
 pub use windows::{check, prepare, run};
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod linux;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use linux::{check, close_inherited_files, enter, prepare};
+
 /// Instead of a connection, to end right away.
 pub const CHECK: &str = "check";
 
 /// To be called by the main process before Servo starts.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
 pub fn prepare() -> std::io::Result<()> {
     Ok(())
 }
 
 /// Fails if pages cannot run in their sandbox.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
 pub fn check() -> std::io::Result<()> {
     Ok(())
+}
+
+/// Pages have no sandbox on this system yet.
+#[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
+pub fn close_inherited_files() -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Pages have no sandbox on this system yet.
+#[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
+pub fn enter(token: &str) -> std::io::Result<String> {
+    Ok(token.to_owned())
 }
 
 #[cfg(windows)]
