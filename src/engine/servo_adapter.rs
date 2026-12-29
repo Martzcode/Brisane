@@ -141,13 +141,27 @@ struct Health {
     /// When the last question was asked, until it is answered.
     asked: Cell<Option<Instant>>,
     failures: Cell<u32>,
+    /// Whether it ever answered.
+    started: Cell<bool>,
+}
+
+impl Health {
+    fn is_gone(&self) -> bool {
+        let limit = if self.started.get() {
+            CRASH_FAILURES
+        } else {
+            START_FAILURES
+        };
+        self.failures.get() >= limit
+    }
 }
 
 /// How often to check that the processes of the pages are alive.
 const CRASH_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 const CRASH_ANSWER_DELAY: Duration = Duration::from_secs(2);
-/// A page that is just being created fails too, but not for long.
 const CRASH_FAILURES: u32 = 2;
+/// A page that is just being created fails too, for a few seconds if the computer is busy.
+const START_FAILURES: u32 = 20;
 /// How long the menu waits for the selected text, in case the page is busy.
 const SELECTION_DELAY: Duration = Duration::from_millis(300);
 /// Passwords must not end up in a menu, nor in a search engine.
@@ -274,6 +288,7 @@ struct Delegate {
     dialogs_blocked: Cell<bool>,
     /// The last address was the one of a file: the page did not change.
     is_file: Cell<bool>,
+    fullscreen: Cell<bool>,
     opened_by_page: bool,
 }
 
@@ -291,6 +306,7 @@ impl Delegate {
             dialog_count: Cell::default(),
             dialogs_blocked: Cell::default(),
             is_file: Cell::default(),
+            fullscreen: Cell::default(),
             opened_by_page: false,
         }
     }
@@ -389,6 +405,17 @@ impl WebViewDelegate for Delegate {
         // Servo does not report the start of a reload, only what follows.
         if matches!(status, LoadStatus::Started | LoadStatus::HeadParsed) {
             self.allow_dialogs();
+            self.fullscreen.set(false);
+        }
+    }
+
+    /// Servo already asks for an action of the user, but in the process of the page, which could
+    /// be lying. Checked again here: a page alone on the screen can imitate anything.
+    fn notify_fullscreen_state_changed(&self, webview: WebView, is_fullscreen: bool) {
+        if !is_fullscreen || self.fullscreen.get() || self.shared.use_action() {
+            self.fullscreen.set(is_fullscreen);
+        } else {
+            webview.exit_fullscreen();
         }
     }
 
@@ -535,6 +562,7 @@ fn check_health(tab: &ServoTab) {
         let failures = if is_gone {
             health.failures.get() + 1
         } else {
+            health.started.set(true);
             0
         };
         health.failures.set(failures);
@@ -926,7 +954,7 @@ impl ServoEngine {
         }
         for index in 0..self.tabs.len() {
             let tab = &self.tabs[index];
-            if !tab.delegate.crashed.get() && tab.health.failures.get() < CRASH_FAILURES {
+            if !tab.delegate.crashed.get() && !tab.health.is_gone() {
                 continue;
             }
             let delegate = Rc::new(Delegate::new(self.shared.clone()));
@@ -1233,6 +1261,8 @@ impl ServoEngine {
 
     /// Shows a tab and puts the previous one to sleep.
     fn activate(&mut self, index: usize) {
+        // Neither the tab being left nor the next one, which may have asked in the background.
+        self.exit_fullscreen();
         if index != self.active {
             let previous = self.active();
             previous.webview.set_focused(false);
@@ -1242,6 +1272,7 @@ impl ServoEngine {
         self.frame = None;
         self.last_press = None;
         self.active().webview.show();
+        self.exit_fullscreen();
     }
 
     fn remove_tab(&mut self, index: usize) {
@@ -1884,6 +1915,17 @@ impl WebEngine for ServoEngine {
 
     fn stop_finding(&mut self) {
         self.finder = None;
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        self.active().delegate.fullscreen.get()
+    }
+
+    fn exit_fullscreen(&mut self) {
+        let tab = self.active();
+        if tab.delegate.fullscreen.replace(false) {
+            tab.webview.exit_fullscreen();
+        }
     }
 
     fn request_frame(&mut self) {

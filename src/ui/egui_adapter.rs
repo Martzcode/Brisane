@@ -156,6 +156,15 @@ struct BrowserApp {
     open_window: fn(&launch::Options) -> io::Result<()>,
     /// Message about something that was just done, and when it appeared.
     notice: Option<(String, Instant)>,
+    /// Asked by the user. A page can also want the whole screen for itself.
+    fullscreen: bool,
+    page_fullscreen: bool,
+    /// What the window was last told.
+    window_fullscreen: bool,
+    /// Whether the tabs and the toolbar are displayed, and where they end.
+    bars_shown: bool,
+    bars_bottom: f32,
+    address_focused: bool,
 }
 
 impl BrowserApp {
@@ -190,6 +199,12 @@ impl BrowserApp {
             choose_files: file_dialog::open,
             open_window: launch::open_window,
             notice: None,
+            fullscreen: false,
+            page_fullscreen: false,
+            window_fullscreen: false,
+            bars_shown: true,
+            bars_bottom: 0.0,
+            address_focused: false,
             engine,
             address: String::new(),
             error: None,
@@ -245,6 +260,7 @@ impl BrowserApp {
                 egui::TextEdit::singleline(&mut self.address).hint_text(hint),
             );
             self.address_rect = response.rect;
+            self.address_focused = response.has_focus() || self.focus_address;
             if std::mem::take(&mut self.focus_address) {
                 response.request_focus();
             }
@@ -736,10 +752,18 @@ impl BrowserApp {
             self.notice = None;
             return;
         }
+        // Hard to miss when a page takes the whole screen, as it could imitate another program.
+        let (pivot, position) = if self.page_fullscreen {
+            let position = page.center_top() + egui::vec2(0.0, 24.0);
+            (egui::Align2::CENTER_TOP, position)
+        } else {
+            let position = page.left_bottom() + egui::vec2(8.0, -8.0);
+            (egui::Align2::LEFT_BOTTOM, position)
+        };
         egui::Area::new(egui::Id::unique("notice"))
             .order(egui::Order::Foreground)
-            .pivot(egui::Align2::LEFT_BOTTOM)
-            .fixed_pos(page.left_bottom() + egui::vec2(8.0, -8.0))
+            .pivot(pivot)
+            .fixed_pos(position)
             .constrain_to(page)
             .interactable(false)
             .show(ctx, |ui| {
@@ -766,6 +790,14 @@ impl BrowserApp {
             )
         };
         let pressed = |modifiers, key| ctx.input_mut(|input| input.consume_key(modifiers, key));
+        // Never left to the page, which could keep the user from leaving.
+        if self.engine.is_fullscreen() && pressed(Modifiers::NONE, Key::Escape) {
+            self.engine.exit_fullscreen();
+        }
+        if pressed(Modifiers::NONE, Key::F11) {
+            self.fullscreen = !self.window_fullscreen;
+            self.engine.exit_fullscreen();
+        }
         // Those with Shift come first: egui ignores extra Shift keys when matching.
         let shift = Modifiers::COMMAND | Modifiers::SHIFT;
         // Same as the other browsers.
@@ -828,6 +860,47 @@ impl BrowserApp {
         }
     }
 
+    /// Makes the window follow what the user and the page want, and hides the bars accordingly.
+    fn update_fullscreen(&mut self, ctx: &egui::Context) {
+        let by_page = self.engine.is_fullscreen();
+        if by_page != self.page_fullscreen {
+            self.page_fullscreen = by_page;
+            self.notice = None;
+            if by_page {
+                let site = self.engine.state().url.and_then(|url| {
+                    let url = url::Url::parse(&url).ok()?;
+                    url.host_str().map(str::to_owned)
+                });
+                let site = site.unwrap_or_else(|| "This page".to_owned());
+                let message = format!("Press Esc to leave full screen. Shown by {site}");
+                self.notice = Some((message, Instant::now()));
+                self.suggestions = None;
+                self.address_focused = false;
+                self.focus_page = true;
+            }
+        }
+        let fullscreen = self.fullscreen || by_page;
+        if fullscreen != self.window_fullscreen {
+            self.window_fullscreen = fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
+            if fullscreen && !by_page {
+                let message = "Press F11 to leave full screen".to_owned();
+                self.notice = Some((message, Instant::now()));
+            }
+        }
+        // The bars come back when the pointer touches the top of the screen, but not for a page
+        // that has it all.
+        let limit = if self.bars_shown {
+            self.bars_bottom
+        } else {
+            1.0
+        };
+        let (pointer, is_down) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.any_down()));
+        let is_near = pointer.is_some_and(|pos| pos.y <= limit) && (self.bars_shown || !is_down);
+        self.bars_shown =
+            !fullscreen || !by_page && (is_near || self.address_focused || self.focus_address);
+    }
+
     fn zoom_with_wheel(&mut self, ctx: &egui::Context) {
         let events = ctx.input(|i| i.events.clone());
         for event in events.iter().filter(|event| is_zoom(event)) {
@@ -851,12 +924,16 @@ impl BrowserApp {
         self.record_visits(&tabs);
         let active = self.engine.active_tab();
         let shortcut = egui_tabs::shortcut(ui.ctx(), &tabs, active);
-        let clicked = egui::Panel::top("tabs")
-            .exact_size(egui_tabs::HEIGHT)
-            .show(ui, |ui| {
-                egui_tabs::show(ui, &tabs, active, active != self.tab)
-            })
-            .inner;
+        let clicked = if self.bars_shown {
+            egui::Panel::top("tabs")
+                .exact_size(egui_tabs::HEIGHT)
+                .show(ui, |ui| {
+                    egui_tabs::show(ui, &tabs, active, active != self.tab)
+                })
+                .inner
+        } else {
+            None
+        };
         match shortcut.or(clicked) {
             Some(TabAction::Open) => {
                 self.engine.open_tab();
@@ -897,17 +974,28 @@ impl BrowserApp {
         self.apply_settings(ui.ctx());
         self.navigation_shortcuts(ui.ctx());
         self.zoom_with_wheel(ui.ctx());
+        self.update_fullscreen(ui.ctx());
+        let screen = ui.available_rect_before_wrap();
         self.tab_strip(ui);
-        egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+        if self.bars_shown {
+            egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+        }
+        let page = ui.available_rect_before_wrap();
+        self.bars_bottom = page.top();
+        // In full screen, the bars push the page down without resizing it, as they do not stay.
+        let page_size = if self.window_fullscreen {
+            screen.size()
+        } else {
+            page.size()
+        };
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show(ui, |ui| self.page(ui));
+            .show(ui, |ui| self.page(ui, page_size));
         ui.ctx().request_repaint_after(IDLE_INTERVAL);
     }
 
-    fn page(&mut self, ui: &mut egui::Ui) {
+    fn page(&mut self, ui: &mut egui::Ui, available: egui::Vec2) {
         let rect = ui.available_rect_before_wrap();
-        let available = rect.size();
         let scale = ui.ctx().pixels_per_point();
         let size = (
             (available.x * scale).round().max(1.0) as u32,
@@ -1224,6 +1312,7 @@ mod tests {
         dialog: Option<Rc<Dialog>>,
         file_request: Option<Rc<FileRequest>>,
         files: Option<Option<Vec<PathBuf>>>,
+        fullscreen: bool,
         searches: Vec<(String, FindStep)>,
         answer: Option<(DialogAnswer, bool)>,
         loading: bool,
@@ -1392,6 +1481,12 @@ mod tests {
                 total: 7,
             })
         }
+        fn is_fullscreen(&self) -> bool {
+            self.0.borrow().fullscreen
+        }
+        fn exit_fullscreen(&mut self) {
+            self.0.borrow_mut().fullscreen = false;
+        }
         fn stop_finding(&mut self) {
             self.0.borrow_mut().searches.clear();
         }
@@ -1519,6 +1614,85 @@ mod tests {
                 }]);
             }
         }
+    }
+
+    #[test]
+    fn f11_hides_the_bars_until_the_pointer_reaches_the_top() {
+        let mut harness = Harness::new();
+        harness.click(400.0, 300.0);
+        let size = harness.app.viewport_size;
+        harness.press(egui::Key::F11);
+        assert!(harness.app.window_fullscreen && !harness.app.bars_shown);
+        assert_eq!(harness.app.viewport_size, (800, 600));
+
+        // The page keeps its size while the bars are there.
+        harness.frame(vec![egui::Event::PointerMoved(egui::pos2(400.0, 0.0))]);
+        assert!(harness.app.bars_shown);
+        harness.frame(vec![egui::Event::PointerMoved(egui::pos2(400.0, 40.0))]);
+        assert!(harness.app.bars_shown);
+        assert_eq!(harness.app.viewport_size, (800, 600));
+        harness.frame(vec![egui::Event::PointerMoved(egui::pos2(400.0, 300.0))]);
+        assert!(!harness.app.bars_shown);
+
+        // This one belongs to the page.
+        harness.log.borrow_mut().input.clear();
+        harness.press(egui::Key::Escape);
+        assert!(harness.app.window_fullscreen);
+        assert!(!harness.log.borrow().input.is_empty());
+
+        harness.press(egui::Key::F11);
+        assert!(!harness.app.window_fullscreen && harness.app.bars_shown);
+        assert_eq!(harness.app.viewport_size, size);
+        assert!(harness.log.borrow().input.iter().all(|event| {
+            !matches!(
+                event,
+                InputEvent::Key {
+                    key: crate::engine::Key::Function(11),
+                    pressed: true,
+                    ..
+                }
+            )
+        }));
+    }
+
+    #[test]
+    fn a_page_in_full_screen_can_always_be_left() {
+        for key in [egui::Key::Escape, egui::Key::F11] {
+            let mut harness = Harness::new();
+            harness.click(400.0, 300.0);
+            {
+                let mut log = harness.log.borrow_mut();
+                log.url = Some("https://video.example/watch".to_owned());
+                log.fullscreen = true;
+                log.input.clear();
+            }
+            harness.wait_for("Press Esc");
+            let text = harness.text();
+            assert!(text.contains("Press Esc"), "{text}");
+            assert!(text.contains("video.example"), "{text}");
+            assert!(harness.app.window_fullscreen);
+
+            // Even there, the bars do not cover the page.
+            harness.frame(vec![egui::Event::PointerMoved(egui::pos2(400.0, 0.0))]);
+            assert!(!harness.app.bars_shown);
+
+            harness.press(key);
+            assert!(!harness.log.borrow().fullscreen);
+            assert!(!harness.app.window_fullscreen && harness.app.bars_shown);
+            let is_press =
+                |event: &InputEvent| matches!(event, InputEvent::Key { pressed: true, .. });
+            assert!(!harness.log.borrow().input.iter().any(is_press));
+        }
+    }
+
+    #[test]
+    fn a_new_tab_shows_the_address_bar_in_full_screen() {
+        let mut harness = Harness::new();
+        harness.click(400.0, 300.0);
+        harness.press(egui::Key::F11);
+        harness.press_with(egui::Key::T, egui::Modifiers::COMMAND);
+        harness.frame(vec![]);
+        assert!(harness.app.window_fullscreen && harness.app.bars_shown);
     }
 
     fn option(id: usize, disabled: bool) -> SelectOption {
