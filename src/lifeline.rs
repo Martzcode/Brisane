@@ -15,7 +15,7 @@ use std::{env, io, process, thread};
 const VARIABLE: &str = "BRISANE_LIFELINE";
 const PREFIX: &str = "brisane-";
 const SUFFIX: &str = ".lifeline";
-const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_AGE: Duration = Duration::from_secs(60);
 
 /// To be called by the main process before it starts any thread.
 pub fn hold() -> io::Result<()> {
