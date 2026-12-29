@@ -75,6 +75,14 @@ fn serve_page() -> String {
                 if read == 0 {
                     return;
                 }
+                if buf[..read].starts_with(b"GET /never") {
+                    // Like a server that hangs, until the browser gives up.
+                    let _ = stream.read(&mut buf);
+                    return;
+                }
+                if buf[..read].starts_with(b"GET /late ") {
+                    thread::sleep(Duration::from_secs(1));
+                }
                 let page = if buf[..read].starts_with(b"GET /input ") {
                     INPUT_PAGE
                 } else if buf[..read].starts_with(b"GET /preferences ") {
@@ -85,6 +93,12 @@ fn serve_page() -> String {
                     DRAWING_PAGE
                 } else if buf[..read].starts_with(b"GET /fullscreen ") {
                     FULLSCREEN_PAGE
+                } else if buf[..read].starts_with(b"GET /late ") {
+                    "<!DOCTYPE html><title>late</title>"
+                } else if buf[..read].starts_with(b"GET /two-links ") {
+                    TWO_LINKS_PAGE
+                } else if buf[..read].starts_with(b"GET /stubborn ") {
+                    STUBBORN_PAGE
                 } else if buf[..read].starts_with(b"GET /dialogs ") {
                     DIALOG_PAGE
                 } else {
@@ -250,6 +264,54 @@ document.onfullscreenchange = () => {
 onclick = () => box.requestFullscreen();
 box.requestFullscreen().then(() => {}, () => document.title = "refused");
 </script>"#;
+/// Follows a link to a server that hangs, then another one.
+const TWO_LINKS_PAGE: &str = r#"<!DOCTYPE html><title>two links</title><script>
+onload = () => setTimeout(() => {
+    location.href = "/never";
+    setTimeout(() => location.href = "/late", 300);
+}, 0);
+</script>"#;
+/// Keeps going elsewhere, to prevent the user from leaving.
+const STUBBORN_PAGE: &str = r#"<!DOCTYPE html><title>stubborn</title><script>
+let count = 0;
+setInterval(() => location.href = "/never" + count++, 20);
+</script>"#;
+
+/// The last address wins, even if the page before it did not arrive yet.
+fn check_changing_address(engine: &mut ServoEngine, root: &str) {
+    let keep_polling = |engine: &mut ServoEngine| {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            engine.poll();
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let load = |engine: &mut ServoEngine, page: &str| {
+        engine.load_url(&format!("{root}{page}")).expect("load_url");
+    };
+    load(engine, "never");
+    keep_polling(engine);
+    load(engine, "late");
+    wait_for_title(engine, "late");
+
+    // Without any delay either.
+    for page in ["", "never", "late", "never", ""] {
+        load(engine, page);
+    }
+    wait_for_title(engine, TITLE);
+
+    load(engine, "two-links");
+    wait_for_title(engine, "late");
+
+    load(engine, "stubborn");
+    wait_until(engine, "the stubborn page", |e| {
+        e.state().title.as_deref() == Some("stubborn")
+    });
+    keep_polling(engine);
+    load(engine, "late");
+    wait_for_title(engine, "late");
+}
+
 /// The page runs each step in turn, and puts the answers in its title.
 const DIALOG_PAGE: &str = r#"<!DOCTYPE html><title>dialogs</title><script>
 setTimeout(() => {
@@ -650,22 +712,15 @@ fn main() {
     check_dialogs(&mut engine, &url);
     check_preferences(&mut engine, &url);
     check_fullscreen(&mut engine, &url);
+    check_changing_address(&mut engine, &url);
 
     engine.load_url(&format!("{url}fonts")).expect("load_url");
     wait_for_title(&mut engine, "fonts ready");
 
     // Used to overflow a stack, which kills the whole process.
-    // Servo ignores an address given while the page before it is still settling: ask again.
-    let mut asked: Option<Instant> = None;
+    engine.load_url(&format!("{url}deep")).expect("load_url");
     wait_until(&mut engine, "the deep page", |e| {
-        if e.state().title.as_deref() == Some("deep") {
-            return true;
-        }
-        if asked.is_none_or(|asked| asked.elapsed() > Duration::from_secs(15)) {
-            asked = Some(Instant::now());
-            e.load_url(&format!("{url}deep")).expect("load_url");
-        }
-        false
+        e.state().title.as_deref() == Some("deep")
     });
     println!("loads_and_renders_a_local_page: ok");
 }

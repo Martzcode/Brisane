@@ -21,6 +21,15 @@ Si la cause n'a pas été trouvée, l'écrire clairement et mettre l'entrée dan
 
 ## Arrêts et blocages
 
+### Une adresse demandée pendant qu'une autre page arrive est ignorée
+
+- **Date et commit :** 2026-12-29, « fix: let a new address replace a page still on its way »
+- **Symptôme :** la nouvelle page ne vient jamais, sans aucun message. Avec un site qui ne répond pas, l'onglet reste bloqué jusqu'à ce que Servo abandonne. Pour le reproduire : demander une adresse dont le serveur ne répond jamais, puis une autre. Vu d'abord dans les tests, environ une fois sur quinze quand l'ordinateur est très occupé.
+- **Cause :** Servo abandonne toute nouvelle demande tant que le serveur de la page précédente n'a pas répondu (`load_url` dans `servo-constellation`). Aucun événement ne le signale.
+- **Correction :** copie modifiée de ce module dans `vendor/servo-constellation`. La dernière demande remplace celle qui est en route, que ce soit une adresse ou un lien. Une page ne peut pas remplacer une adresse demandée par l'utilisateur, sinon elle pourrait l'empêcher de partir (`from_embedder`).
+- **Vérification :** `check_changing_address` dans `tests/servo_engine.rs` : serveur qui ne répond jamais, adresses demandées coup sur coup, deux liens de suite, et page qui essaie sans arrêt d'aller ailleurs. Ce test échoue avec la règle d'origine de Servo.
+- **Reste à savoir :** redemander l'adresse depuis Brisane a été écarté : il aurait fallu attendre la réponse du premier serveur.
+
 ### Un nouvel onglet est affiché comme planté alors que l'ordinateur est très occupé
 
 - **Date et commit :** 2026-12-29, « fix: do not take slow pages for crashed ones »
@@ -180,15 +189,6 @@ Si la cause n'a pas été trouvée, l'écrire clairement et mettre l'entrée dan
 - **Symptôme :** la signature échoue pendant la publication.
 - **Cause :** la liste d'arguments avait été renommée `$signArgs`, mais l'appel utilisait encore `@args`, une variable réservée de PowerShell, donc vide.
 - **Correction :** appel avec `@signArgs`, dans `.github/workflows/release.yml`.
-
-## Problèmes connus, pas encore réglés
-
-### Une adresse demandée pendant un chargement peut être ignorée
-
-- **Date :** 2026-12-29
-- **Symptôme :** la nouvelle page ne vient jamais, sans aucun message. Vu dans les tests, environ une fois sur quinze quand l'ordinateur est très occupé.
-- **Cause :** d'après son code, Servo abandonne une demande si une autre page est encore en train de remplacer la précédente (`load_url` dans `servo-constellation`). Aucun événement ne le signale.
-- **Piste :** garder la dernière adresse demandée, et la redemander si Servo ne l'a pas commencée.
 
 ## Problèmes non élucidés
 
