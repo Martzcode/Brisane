@@ -83,14 +83,17 @@ fn serve_page() -> String {
                     FONT_PAGE
                 } else if buf[..read].starts_with(b"GET /drawing ") {
                     DRAWING_PAGE
+                } else if buf[..read].starts_with(b"GET /fullscreen ") {
+                    FULLSCREEN_PAGE
                 } else if buf[..read].starts_with(b"GET /dialogs ") {
                     DIALOG_PAGE
                 } else {
                     PAGE
                 };
-                // Without optimizations, the script thread needs more stack for each level on macOS.
+                // Without optimizations, the script thread needs more stack for each level on
+                // macOS and Windows.
                 // This is still more than the 400 levels that used to be too many.
-                let levels = if cfg!(all(target_os = "macos", debug_assertions)) {
+                let levels = if cfg!(all(any(target_os = "macos", windows), debug_assertions)) {
                     500
                 } else {
                     1000
@@ -140,6 +143,22 @@ fn wait_for_title(engine: &mut ServoEngine, title: &str) {
         let state = e.state();
         !state.loading && state.title.as_deref() == Some(title)
     });
+}
+
+/// Clicks again from time to time: the first click is lost if nothing was painted yet.
+fn click_for_fullscreen(engine: &mut ServoEngine) {
+    let mut clicked: Option<Instant> = None;
+    let start = Instant::now();
+    while !engine.is_fullscreen() {
+        assert!(start.elapsed() < TIMEOUT, "no full screen");
+        if clicked.is_none_or(|clicked| clicked.elapsed() > Duration::from_secs(2)) {
+            clicked = Some(Instant::now());
+            click(engine, 50.0, 50.0);
+        }
+        engine.request_frame();
+        engine.poll();
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn click(engine: &mut ServoEngine, x: f32, y: f32) {
@@ -221,6 +240,16 @@ const FONT_PAGE: &str = r#"<!DOCTYPE html><title>fonts</title><script>
 document.fonts.load("10px sans-serif").then(() => document.title = "fonts ready");
 </script>"#;
 
+/// Asks for the whole screen by itself, then for each click.
+const FULLSCREEN_PAGE: &str = r#"<!DOCTYPE html><title>loading</title><body>
+<div style="width: 200px; height: 100px"></div><script>
+const box = document.querySelector("div");
+document.onfullscreenchange = () => {
+    document.title = document.fullscreenElement ? "full" : "normal";
+};
+onclick = () => box.requestFullscreen();
+box.requestFullscreen().then(() => {}, () => document.title = "refused");
+</script>"#;
 /// The page runs each step in turn, and puts the answers in its title.
 const DIALOG_PAGE: &str = r#"<!DOCTYPE html><title>dialogs</title><script>
 setTimeout(() => {
@@ -306,6 +335,35 @@ fn check_drawing(engine: &mut ServoEngine, root: &str) {
         ];
         colors == [BLUE, WHITE, WHITE, BLUE, light, WHITE, WHITE, [0, 255, 0]]
     });
+}
+
+/// Ends with a single tab.
+fn check_fullscreen(engine: &mut ServoEngine, root: &str) {
+    let url = format!("{root}fullscreen");
+    engine.load_url(&url).expect("load_url");
+    wait_for_title(engine, "refused");
+    assert!(!engine.is_fullscreen());
+
+    click_for_fullscreen(engine);
+    wait_for_title(engine, "full");
+    engine.exit_fullscreen();
+    assert!(!engine.is_fullscreen());
+    wait_for_title(engine, "normal");
+
+    // Neither another tab nor another page inherits it.
+    click_for_fullscreen(engine);
+    let first = engine.active_tab();
+    engine.open_tab();
+    assert!(!engine.is_fullscreen());
+    engine.close_tab(engine.active_tab());
+    assert_eq!(engine.active_tab(), first);
+    assert!(!engine.is_fullscreen());
+    wait_for_title(engine, "normal");
+    click_for_fullscreen(engine);
+    wait_for_title(engine, "full");
+    engine.load_url(root).expect("load_url");
+    wait_for_title(engine, TITLE);
+    assert!(!engine.is_fullscreen());
 }
 
 /// Expects `INPUT_PAGE` in the only tab. Ends with a single blank tab.
@@ -591,12 +649,23 @@ fn main() {
     check_tabs(&mut engine, &url);
     check_dialogs(&mut engine, &url);
     check_preferences(&mut engine, &url);
+    check_fullscreen(&mut engine, &url);
 
     engine.load_url(&format!("{url}fonts")).expect("load_url");
     wait_for_title(&mut engine, "fonts ready");
 
     // Used to overflow a stack, which kills the whole process.
-    engine.load_url(&format!("{url}deep")).expect("load_url");
-    wait_for_title(&mut engine, "deep");
+    // Servo ignores an address given while the page before it is still settling: ask again.
+    let mut asked: Option<Instant> = None;
+    wait_until(&mut engine, "the deep page", |e| {
+        if e.state().title.as_deref() == Some("deep") {
+            return true;
+        }
+        if asked.is_none_or(|asked| asked.elapsed() > Duration::from_secs(15)) {
+            asked = Some(Instant::now());
+            e.load_url(&format!("{url}deep")).expect("load_url");
+        }
+        false
+    });
     println!("loads_and_renders_a_local_page: ok");
 }

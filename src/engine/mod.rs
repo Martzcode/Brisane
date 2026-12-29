@@ -205,6 +205,11 @@ pub trait WebEngine {
     /// Gives these files to the page, or none if the user changed their mind. The page can only
     /// read the files it is given.
     fn answer_file_request(&mut self, files: Option<Vec<PathBuf>>);
+    /// Whether the page wants the whole screen, for a video for example. Only granted right after
+    /// an action of the user, and to the active tab.
+    fn is_fullscreen(&self) -> bool;
+    /// Takes the whole screen back from the page. Works at once, even if the page is stuck.
+    fn exit_fullscreen(&mut self);
     /// Searches the active tab, and shows what is found. The page only sees what gets
     /// selected.
     fn find(&mut self, text: &str, step: FindStep);
