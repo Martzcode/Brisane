@@ -569,31 +569,54 @@ fn check_health(tab: &ServoTab) {
     });
 }
 
+/// Returns the exit code of the page, once it is over.
+#[cfg(windows)]
+fn run_page(token: &str) -> io::Result<i32> {
+    if let Some(lifeline) = lifeline::open() {
+        lifeline.follow();
+    }
+    sandbox::run(token).map(|code| code as i32)
+}
+
+/// Returns the exit code of the page, once it is over. The order matters: the protection only
+/// covers the threads started after it, and prevents from opening files.
+#[cfg(not(windows))]
+fn run_page(token: &str) -> io::Result<i32> {
+    sandbox::close_inherited_files()?;
+    let lifeline = lifeline::open();
+    let connection = sandbox::enter(token)?;
+    if let Some(lifeline) = lifeline {
+        lifeline.follow();
+    }
+    servo::run_content_process(connection);
+    Ok(0)
+}
+
 /// Servo runs this same program again for each isolated site, with these arguments. Has to be
 /// called first thing, before starting any thread: does not return in such a process.
 pub fn run_content_process_if_asked() {
     let mut arguments = std::env::args().skip(1);
     match arguments.next().as_deref() {
         Some("--content-process") => {
-            lifeline::follow();
             let token = arguments.next().unwrap_or_default();
-            #[cfg(windows)]
-            match sandbox::run(&token) {
-                Ok(code) => std::process::exit(code as i32),
+            match run_page(&token) {
+                Ok(code) => std::process::exit(code),
                 Err(error) => {
                     // Without its protection, the page does not run at all.
                     eprintln!("brisane: cannot run a page in its sandbox: {error}");
                     std::process::exit(1);
                 }
             }
-            #[cfg(not(windows))]
-            {
-                servo::run_content_process(token);
-                std::process::exit(0);
-            }
         }
         Some(sandbox::ARGUMENT) => {
             let connection = arguments.next().unwrap_or_default();
+            // On the other systems, only used for the check.
+            #[cfg(not(windows))]
+            if let Err(error) = sandbox::enter(sandbox::CHECK) {
+                eprintln!("brisane: the sandbox of the pages does not work: {error}");
+                std::process::exit(1);
+            }
+            #[cfg(windows)]
             if connection != sandbox::CHECK {
                 servo::run_content_process(connection);
             }

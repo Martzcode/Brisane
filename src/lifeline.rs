@@ -30,21 +30,34 @@ pub fn hold() -> io::Result<()> {
     Ok(())
 }
 
-/// To be called by the other processes. Ends the current one as soon as the main one is gone.
-pub fn follow() {
+/// What the other processes have to watch.
+pub struct Lifeline {
+    path: PathBuf,
+    file: io::Result<File>,
+}
+
+/// To be called by the other processes while they can still open files.
+pub fn open() -> Option<Lifeline> {
     skip_error_report();
-    let Some(path) = env::var_os(VARIABLE).map(PathBuf::from) else {
-        return;
-    };
-    thread::spawn(move || {
-        if let Ok(file) = File::open(&path)
-            && file.lock().is_ok()
-        {
-            drop(file);
-            let _ = fs::remove_file(&path);
-        }
-        exit_now();
-    });
+    let path = env::var_os(VARIABLE).map(PathBuf::from)?;
+    let file = File::open(&path);
+    Some(Lifeline { path, file })
+}
+
+impl Lifeline {
+    /// Ends the current process as soon as the main one is gone.
+    pub fn follow(self) {
+        thread::spawn(move || {
+            if let Ok(file) = self.file
+                && file.lock().is_ok()
+            {
+                drop(file);
+                // Refused in the sandbox of Linux: a later start does it.
+                let _ = fs::remove_file(&self.path);
+            }
+            exit_now();
+        });
+    }
 }
 
 /// `process::exit` first cleans up what the script engine may still be using in another thread,

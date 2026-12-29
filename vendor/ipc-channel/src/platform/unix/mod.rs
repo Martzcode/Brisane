@@ -463,6 +463,15 @@ impl OsIpcSender {
     }
 
     pub fn connect(name: String) -> Result<OsIpcSender, UnixError> {
+        // Sandboxed processes cannot connect by themselves: they are given a socket that already
+        // is. The other names are absolute paths.
+        if let Ok(fd) = name.parse::<c_int>() {
+            // Fails if this is not an open file.
+            if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+                return Err(UnixError::last());
+            }
+            return Ok(OsIpcSender::from_fd(fd));
+        }
         let name = CString::new(name).unwrap();
         unsafe {
             let fd = libc::socket(libc::AF_UNIX, SOCK_SEQPACKET | SOCK_FLAGS, 0);
