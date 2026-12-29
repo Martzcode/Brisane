@@ -609,16 +609,18 @@ pub fn run_content_process_if_asked() {
             }
         }
         Some(sandbox::ARGUMENT) => {
-            let connection = arguments.next().unwrap_or_default();
-            // On the other systems, only used for the check.
+            #[cfg(windows)]
+            {
+                let connection = arguments.next().unwrap_or_default();
+                if connection != sandbox::CHECK {
+                    servo::run_content_process(connection);
+                }
+            }
+            // The other systems only use it for the check.
             #[cfg(not(windows))]
             if let Err(error) = sandbox::enter(sandbox::CHECK) {
                 eprintln!("brisane: the sandbox of the pages does not work: {error}");
                 std::process::exit(1);
-            }
-            #[cfg(windows)]
-            if connection != sandbox::CHECK {
-                servo::run_content_process(connection);
             }
             std::process::exit(0);
         }
