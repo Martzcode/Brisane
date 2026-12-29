@@ -141,12 +141,27 @@ struct Health {
     /// When the last question was asked, until it is answered.
     asked: Cell<Option<Instant>>,
     failures: Cell<u32>,
+    /// Whether it ever answered.
+    started: Cell<bool>,
+}
+
+impl Health {
+    fn is_gone(&self) -> bool {
+        let limit = if self.started.get() {
+            CRASH_FAILURES
+        } else {
+            START_FAILURES
+        };
+        self.failures.get() >= limit
+    }
 }
 
 /// How often to check that the processes of the pages are alive.
 const CRASH_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 const CRASH_ANSWER_DELAY: Duration = Duration::from_secs(2);
 /// A page that is just being created fails too, but not for long.
+/// A page that is just being created fails too, for a few seconds if the computer is busy.
+const START_FAILURES: u32 = 20;
 const CRASH_FAILURES: u32 = 2;
 /// How long the menu waits for the selected text, in case the page is busy.
 const SELECTION_DELAY: Duration = Duration::from_millis(300);
@@ -547,6 +562,7 @@ pub fn run_content_process_if_asked() {
     let mut arguments = std::env::args().skip(1);
     match arguments.next().as_deref() {
         Some("--content-process") => {
+            health.started.set(true);
             lifeline::follow();
             let token = arguments.next().unwrap_or_default();
             #[cfg(windows)]
@@ -926,7 +942,7 @@ impl ServoEngine {
         }
         for index in 0..self.tabs.len() {
             let tab = &self.tabs[index];
-            if !tab.delegate.crashed.get() && tab.health.failures.get() < CRASH_FAILURES {
+            if !tab.delegate.crashed.get() && !tab.health.is_gone() {
                 continue;
             }
             let delegate = Rc::new(Delegate::new(self.shared.clone()));

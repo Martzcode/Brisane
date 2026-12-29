@@ -21,6 +21,14 @@ Si la cause n'a pas été trouvée, l'écrire clairement et mettre l'entrée dan
 
 ## Arrêts et blocages
 
+### Un nouvel onglet est affiché comme planté alors que l'ordinateur est très occupé
+
+- **Date et commit :** 2026-12-29, « fix: do not take slow pages for crashed ones »
+- **Symptôme :** la page d'erreur s'affiche dans un onglet qui vient de s'ouvrir, sans que rien ait planté. Vu en lançant trois séries de tests en même temps.
+- **Cause :** Brisane interroge chaque page toutes les demi-secondes et la croit perdue après deux échecs. Une page dont le processus n'a pas encore démarré échoue de la même façon.
+- **Correction :** une page qui n'a encore jamais répondu a droit à 20 échecs, soit environ 10 secondes (`Health::is_gone` dans `src/engine/servo_adapter.rs`). Les autres gardent la détection rapide.
+- **Vérification :** `tests/servo_engine.rs` lancé 44 fois, par groupes de quatre à la fois, sans revoir ce faux plantage. `tests/isolation.rs` vérifie que les vrais plantages sont toujours détectés.
+
 ### Brisane se ferme au survol ou au clic d'un bouton de Wikipédia
 
 - **Date et commit :** 2026-12-28, `18f19c2`
@@ -45,7 +53,7 @@ Si la cause n'a pas été trouvée, l'écrire clairement et mettre l'entrée dan
 - **Cause :** Servo met en page de façon récursive, sur des threads dont la pile ne fait que 512 Ko. Elle déborde, ce qui arrête le processus entier.
 - **Correction :** pile de 64 Mo, avec `SERVO_STYLE_THREAD_STACK_SIZE_KB` dans `.cargo/config.toml`. Cette mémoire est seulement réservée : elle n'est utilisée que par les pages qui en ont besoin. Une première valeur de 4 Mo réglait Facebook, mais pas le cas général.
 - **Vérification :** page `/deep` dans `tests/servo_engine.rs`.
-- **Reste à savoir :** au-delà d'environ 3000 niveaux, c'est la pile du thread de script qui déborde, et Servo en fixe la taille. Depuis l'isolation des pages, seul l'onglet concerné est perdu.
+- **Reste à savoir :** plus loin, c'est la pile du thread de script qui déborde, et Servo en fixe la taille. Mesuré le 2026-12-29 en version optimisée sous Windows : 1500 niveaux passent, 2500 débordent. En version de développement sous Windows, la limite est entre 600 et 700, d'où une page de test moins profonde. Depuis l'isolation des pages, seul l'onglet concerné est perdu.
 
 ### Une adresse ouverte dès le démarrage est perdue
 
@@ -145,6 +153,13 @@ Si la cause n'a pas été trouvée, l'écrire clairement et mettre l'entrée dan
 - **Correction :** sous Windows, la CI compile tout mais ne lance que les tests unitaires (`.github/workflows/ci.yml`). Les tests complets tournent sous Linux.
 - **Reste à savoir :** les tests complets sont donc à lancer sur un vrai PC Windows avant chaque PR.
 
+### La construction des tests échoue avec « required to be available in rlib format »
+
+- **Date :** 2026-12-29
+- **Symptôme :** `cargo test` s'arrête sur des fichiers prétendument introuvables, alors qu'ils existent.
+- **Cause :** très probablement un manque de mémoire. Chaque programme de test demande 5 à 6 Go pendant sa liaison, et cargo en lie plusieurs à la fois.
+- **Correction :** sur un PC de 16 Go, lancer `cargo test -j 1`, ou `-j 2` si rien d'autre ne tourne.
+
 ### Un test échoue parfois sur la couleur de la page
 
 - **Date et commit :** 2026-12-25, `0117325`
@@ -165,6 +180,15 @@ Si la cause n'a pas été trouvée, l'écrire clairement et mettre l'entrée dan
 - **Symptôme :** la signature échoue pendant la publication.
 - **Cause :** la liste d'arguments avait été renommée `$signArgs`, mais l'appel utilisait encore `@args`, une variable réservée de PowerShell, donc vide.
 - **Correction :** appel avec `@signArgs`, dans `.github/workflows/release.yml`.
+
+## Problèmes connus, pas encore réglés
+
+### Une adresse demandée pendant un chargement peut être ignorée
+
+- **Date :** 2026-12-29
+- **Symptôme :** la nouvelle page ne vient jamais, sans aucun message. Vu dans les tests, environ une fois sur quinze quand l'ordinateur est très occupé.
+- **Cause :** d'après son code, Servo abandonne une demande si une autre page est encore en train de remplacer la précédente (`load_url` dans `servo-constellation`). Aucun événement ne le signale.
+- **Piste :** garder la dernière adresse demandée, et la redemander si Servo ne l'a pas commencée.
 
 ## Problèmes non élucidés
 
